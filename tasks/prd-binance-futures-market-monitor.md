@@ -19,6 +19,7 @@ Program tidak melakukan perdagangan, mengakses saldo, menyimpan dana, membuka po
 7. Mencegah pemeriksaan berjalan bersamaan.
 8. Menjalankan kembali program setelah komputer dimulai ulang.
 9. Mendukung Windows dan Ubuntu menggunakan isi program yang sama.
+10. Tidak berhenti hanya karena satu putaran gagal; layanan rutin menunggu batas jam UTC berikutnya.
 
 ### **Non-Goals**
 
@@ -42,15 +43,18 @@ Program tidak melakukan perdagangan, mengakses saldo, menyimpan dana, membuka po
 **Acceptance Criteria:**
 
 - Program mengambil waktu melalui `GET /fapi/v1/time` sebelum setiap pemeriksaan.
-- Waktu yang diterima harus berupa angka waktu resmi Binance dalam milidetik.
+- Waktu yang diterima (`serverTime`) harus berupa bilangan bulat positif dalam milidetik; nilai kosong, desimal, teks, nol, atau negatif tidak sah.
 - Semua waktu laporan menggunakan UTC.
 - Semua catatan kegiatan menggunakan format UTC.
 - Jika pengambilan waktu gagal, pemeriksaan pasar dibatalkan.
 - Program tidak membuat waktu Binance pengganti menggunakan perkiraan jam komputer.
-- Program menghitung jadwal berikutnya berdasarkan pergantian jam UTC.
-- Perubahan zona waktu komputer tidak mengubah waktu yang tercetak pada laporan.
-- Program menggunakan waktu tunggu yang tidak berubah akibat perubahan jam komputer.
+- Program menghitung estimasi waktu Binance saat ini sebagai `serverTime` putaran ditambah selisih `time.monotonic()` sejak jawaban waktu diterima. Estimasi ini dipakai untuk jadwal dan pemeriksaan kebaruan; jam komputer tidak dipakai.
+- Program menghitung jadwal berikutnya berdasarkan pergantian jam UTC pertama yang jatuh setelah estimasi tersebut. Lama tunggu dihitung dari estimasi saat ini sehingga putaran yang lambat tidak menggeser jadwal.
+- Setelah menunggu, program mengambil waktu Binance yang baru. Jika waktu tersebut masih lebih awal dari batas jam yang dituju, program menunggu sisanya; pemeriksaan tidak pernah dimulai sebelum batas jam. Jika program terbangun terlambat, hanya satu pemeriksaan dijalankan tanpa laporan susulan.
+- Perubahan zona waktu atau jam komputer tidak mengubah waktu yang tercetak pada laporan maupun lama tunggu yang sudah dihitung.
+- Waktu acuan laporan adalah `serverTime` putaran yang dipotong sampai menit (UTC), bukan batas jam yang dituju, sehingga hasil `--once` dan keterlambatan terlihat jelas.
 - Ketika pertama kali dijalankan setelah komputer dimulai ulang, program mengambil waktu Binance untuk menentukan jadwal berikutnya. Pengambilan awal ini bukan bagian dari tiga pengambilan informasi pasar setiap putaran.
+- Jika pengambilan awal gagal bukan karena HTTP 429/418 (misalnya jaringan belum siap setelah komputer menyala), program mencatat kegagalan dan mengulang setiap 60 detik sampai berhasil. Hal ini diperlukan karena Windows tidak memiliki pengulangan otomatis dan program tidak boleh berhenti hanya karena jaringan belum siap. HTTP 429/418 mengikuti US-010.
 
 **Sumber kebenaran:**
 
@@ -79,10 +83,12 @@ Program tidak melakukan perdagangan, mengakses saldo, menyimpan dana, membuka po
 - Setiap kontrak yang memenuhi kriteria harus memiliki tepat satu `PRICE_FILTER` dengan `tickSize` yang dapat dibaca sebagai angka desimal hingga, positif, dan lebih besar dari nol.
 - `tickSize` disimpan untuk menentukan ketelitian tampilan harga; program tidak menggunakan `pricePrecision` sebagai penggantinya.
 - `symbol` yang kosong atau ganda dalam jawaban `exchangeInfo` menyebabkan pemeriksaan dibatalkan.
+- Penyaringan `contractType == "PERPETUAL"` bersifat sengaja dan ketat: nilai lain, termasuk `TRADIFI_PERPETUAL`, tidak dipertimbangkan.
+- Syarat `excluded_assets` tidak kosong berlaku untuk mode rutin maupun `--once`, karena keduanya menggunakan proses yang sama.
 
 **Sumber kebenaran:**
 
-Binance menyediakan informasi kontrak, termasuk `symbol`, `contractType`, `status`, `baseAsset`, `quoteAsset`, `marginAsset`, dan `filters` melalui `exchangeInfo`.
+Binance menyediakan informasi kontrak, termasuk `symbol`, `contractType`, `status`, `baseAsset`, `quoteAsset`, `marginAsset`, dan `filters` melalui `exchangeInfo`. Dokumentasi Binance juga mencantumkan `TRADIFI_PERPETUAL` sebagai jenis kontrak terpisah; program ini hanya memantau `PERPETUAL`.
 
 ## **US-003: Mengambil Seluruh Data Pasar dalam Satu Pengambilan**
 
@@ -131,24 +137,27 @@ Binance menyediakan `quoteVolume` sebagai nilai transaksi dalam mata uang penila
 
 **Acceptance Criteria:**
 
-- Program menggunakan waktu resmi Binance sebagai pembanding.
-- Program membaca `closeTime` dari setiap ringkasan pasangan.
-- Program menghitung selisih antara waktu acuan Binance dan `closeTime`.
-- Jika selisih lebih dari lima menit, pemeriksaan dibatalkan.
-- Informasi `closeTime` yang kosong atau tidak dapat dibaca menyebabkan pemeriksaan dibatalkan.
+- Pemeriksaan berlaku untuk pasangan kandidat peringkat, yaitu pasangan yang lolos pencocokan snapshot (US-003) serta penyaringan keabsahan dan nilai transaksi (US-004 dan US-006). Pasangan yang sudah dikeluarkan tidak membatalkan putaran.
+- Program membandingkan `closeTime` dengan estimasi waktu Binance, yaitu `serverTime` putaran ditambah selisih `time.monotonic()` sampai jawaban ringkasan pasar diterima. Program tidak membandingkan dengan `serverTime` mentah dan tidak memakai jam lokal komputer.
+- `openTime` dan `closeTime` wajib berupa bilangan bulat milidetik yang tidak negatif, dan `openTime` tidak boleh lebih besar dari `closeTime`. Nilai kosong atau tidak sah pada pasangan kandidat membatalkan seluruh putaran.
+- Selisih `age_ms = estimasi − closeTime` harus berada pada rentang `−1.000 ≤ age_ms ≤ batas`, dengan batas = `max_data_age_minutes × 60 × 1.000` (default lima menit). Di luar rentang tersebut pemeriksaan dibatalkan.
+- Toleransi 1.000 ms ke arah masa depan adalah konstanta kode, bukan pengaturan. Toleransi diperlukan karena waktu Binance diambil sebelum `exchangeInfo` dan ringkasan pasar, sehingga `closeTime` yang sah dapat sedikit lebih baru daripada `serverTime`.
 - Batas lima menit dapat diubah melalui `settings.json`.
-- Program tidak menggunakan jam lokal komputer sebagai pembanding.
-- Seluruh pasangan yang memenuhi kriteria kontrak dan berhasil dicocokkan dengan snapshot ticker harus melewati pemeriksaan kebaruan, sebelum penyaringan volume.
-- `openTime` dan `closeTime` wajib berupa bilangan bulat milidetik yang tidak negatif, dan `openTime` tidak boleh lebih besar dari `closeTime`.
-- Jika `closeTime` berada di masa depan terhadap `serverTime`, putaran dibatalkan.
+- Program mencatat selisih terkecil, terbesar, dan median pada setiap putaran agar perilaku `closeTime` yang sebenarnya dapat ditinjau saat uji langsung.
 - Perhitungan kebaruan tidak boleh dianggap sebagai bukti bahwa transaksi terakhir pada setiap pasangan terjadi dalam lima menit terakhir.
 
 **Penjelasan batas pemeriksaan:**
 
 Binance mendefinisikan `closeTime` sebagai waktu penutupan dalam ringkasan 24 jam. Dokumentasi yang diperiksa tidak secara eksplisit mendefinisikannya sebagai waktu transaksi terakhir setiap pasangan.
 
-Karena itu, pemeriksaan lima menit dalam PRD ini digunakan untuk memeriksa kesesuaian waktu penutupan ringkasan pasar dengan waktu server Binance. Program tidak boleh mengklaim bahwa pemeriksaan tersebut membuktikan setiap harga merupakan hasil transaksi dalam lima menit terakhir.
+Karena itu, pemeriksaan lima menit dalam PRD ini digunakan untuk memeriksa kesesuaian waktu penutupan ringkasan pasar dengan waktu Binance. Program tidak boleh mengklaim bahwa pemeriksaan tersebut membuktikan setiap harga merupakan hasil transaksi dalam lima menit terakhir.
 Jika kebutuhan di kemudian hari berubah menjadi memastikan waktu transaksi terakhir secara khusus, diperlukan sumber informasi perdagangan tambahan. Kebutuhan tersebut tidak termasuk dalam rancangan tiga pengambilan ini.
+
+**Alasan ruang lingkup kandidat dan waktu estimasi:**
+
+- Peringkat hanya dibentuk dari pasangan kandidat, sehingga kebaruan pasangan yang tidak dipakai tidak relevan. Memeriksa seluruh kontrak, termasuk kontrak sepi, membuat satu `closeTime` lama pada kontrak yang tidak dipakai membatalkan laporan setiap jam.
+- Waktu Binance diambil lebih dulu daripada ringkasan pasar. Tanpa estimasi dan toleransi, `closeTime` yang sah dan sedikit lebih baru daripada `serverTime` akan dianggap berada di masa depan dan membatalkan putaran. Estimasi menggunakan `time.monotonic()`, sejalan dengan prinsip tidak memakai jam komputer.
+- Perilaku `closeTime` pada data langsung harus dikonfirmasi pada uji langsung sebelum rilis (Bagian 10, bukti 11).
 
 ## **US-006: Memeriksa Kelengkapan dan Keabsahan Data**
 
@@ -160,7 +169,8 @@ Jika kebutuhan di kemudian hari berubah menjadi memastikan waktu transaksi terak
 - `lastPrice` harus lebih besar dari nol.
 - `priceChangePercent` harus dapat dibaca sebagai angka.
 - `quoteVolume` harus dapat dibaca sebagai angka desimal dan lebih besar dari nol.
-- `closeTime` harus dapat dibaca sebagai waktu milidetik; timestamp yang tidak sah membatalkan seluruh putaran sesuai US-005.
+- `openTime` dan `closeTime` pasangan kandidat harus dapat dibaca sebagai waktu milidetik; timestamp yang tidak sah membatalkan seluruh putaran sesuai US-005.
+- Urutan pemeriksaan: (1) pencocokan snapshot, (2) keabsahan numerik dan nilai transaksi per pasangan, (3) timestamp dan kebaruan pasangan kandidat, (4) jumlah minimal sepuluh pasangan.
 - Semua perhitungan menggunakan angka desimal dan menolak nilai non-finite.
 - Jika pasangan yang memenuhi kriteria kontrak tidak ditemukan sama sekali pada data pasar, seluruh pemeriksaan dibatalkan.
 - Jika nilai numerik per-pasangan (`lastPrice`, `priceChangePercent`, atau `quoteVolume`) tidak sah, pasangan tersebut dikeluarkan; kegagalan integritas snapshot atau timestamp membatalkan seluruh putaran.
@@ -201,13 +211,13 @@ Binance menyediakan `priceChangePercent` sebagai sumber perubahan 24 jam dan `la
 **Acceptance Criteria:**
 
 - Program membuat satu pesan teks untuk setiap putaran yang berhasil.
-- Waktu laporan menggunakan UTC.
+- Waktu laporan menggunakan UTC dengan format `DD NamaBulan YYYY | HH:MM UTC` dari `serverTime` putaran yang dipotong sampai menit; nama bulan memakai pemetaan tetap bahasa Indonesia, bukan locale sistem.
 - Format laporan mengikuti template pesan pada bagian 7.3.
 - Semua sepuluh kontrak ditampilkan.
 - Setiap kontrak menampilkan seluruh informasi wajib.
-- Harga ditampilkan mengikuti skala desimal dari `tickSize` Binance yang telah dinormalisasi.
-- Perubahan harga ditampilkan dengan tanda positif/negatif dan satu angka di belakang koma.
-- Nilai transaksi ditampilkan dalam USDT dengan pemisah ribuan dan dua angka di belakang koma; format tidak bergantung pada locale sistem.
+- Harga ditampilkan mengikuti skala desimal dari `tickSize` Binance yang telah dinormalisasi, yaitu `max(0, -eksponen)`. Contoh: `0.00100000` menghasilkan 3 desimal, sedangkan `10.00000000` (dinormalisasi menjadi `1E+1`) menghasilkan 0 desimal.
+- Perubahan harga dibulatkan dengan `ROUND_HALF_UP` dan ditampilkan dengan tanda positif/negatif serta satu angka di belakang koma. Nilai yang menjadi nol setelah pembulatan (misalnya `-0.04`) ditampilkan `0.0%` tanpa tanda.
+- Nilai transaksi ditampilkan dalam USDT dengan `ROUND_HALF_UP`, koma sebagai pemisah ribuan, titik sebagai pemisah desimal, dan dua angka di belakang titik (contoh `1,234,567.90`); format tidak bergantung pada locale sistem.
 - Pesan tidak melebihi 4.096 karakter.
 - Pengiriman hanya boleh dilakukan setelah seluruh pemeriksaan selesai.
 - Telegram harus mengembalikan jawaban berhasil sebelum pengiriman dicatat berhasil.
@@ -237,6 +247,7 @@ Binance menyediakan `PRICE_FILTER` dengan `tickSize`. Dokumentasinya juga secara
 - Jika waktu tunggu habis setelah pesan dikirim dan hasil belum diketahui, status dicatat sebagai belum terkonfirmasi.
 - Kegagalan dengan hasil yang tidak diketahui tidak boleh diulang otomatis.
 - Program tidak boleh menganggap laporan telah diterima hanya karena proses pengiriman sudah dimulai.
+- Jika waktu tunggu pengulangan (termasuk `retry_after`) akan berakhir setelah batas jam UTC berikutnya menurut estimasi waktu Binance, program tidak menunggu dan tidak mengulang; pengiriman dicatat gagal dengan alasan `retry_window_exceeded` sehingga laporan usang tidak dikirim pada jam berikutnya.
 
 **Sumber kebenaran:**
 
@@ -266,6 +277,8 @@ Batas tiga kali pengulangan dan jeda 5/10/20 detik merupakan ketentuan program, 
 - Penanda tersebut harus tetap ada setelah komputer dimulai ulang.
 - Pengelola harus memeriksa waktu pemblokiran dan memastikan layanan telah dapat digunakan sebelum menghapus penanda.
 - Program tidak boleh mengirim pengambilan baru selama penanda penghentian masih ada.
+- Setelah masa tunggu HTTP 429 berakhir, `next_fetch_not_before_utc` dikembalikan menjadi `null` dan disimpan sebelum permintaan Binance pertama berikutnya.
+- Status HTTP selain 2xx, 429, dan 418 (misalnya 403 pembatasan WAF, 408, atau 5xx) diperlakukan sebagai kegagalan pengambilan: putaran dibatalkan, alasan tersamarkan dicatat, dan tidak ada pengulangan otomatis.
 
 **Sumber kebenaran:**
 
@@ -286,6 +299,7 @@ Binance mendefinisikan HTTP 429 sebagai pelanggaran batas pengambilan dan HTTP 4
 - Kegagalan pengiriman Telegram mengikuti aturan US-009.
 - Waktu tunggu harus diterapkan pada koneksi dan penerimaan jawaban.
 - Program tidak boleh menyebut 15 detik sebagai jaminan batas waktu total penyelesaian seluruh permintaan.
+- Kegagalan atau pembatalan satu putaran pada mode rutin dicatat dan tidak menghentikan proses; program menunggu batas jam UTC berikutnya. Proses hanya berakhir untuk HTTP 418 (kode 78), kesalahan internal yang tidak dapat dipulihkan (kode 1), atau penghentian bersih (kode 0).
 
 **Sumber kebenaran:**
 
@@ -305,6 +319,7 @@ Dokumentasi Requests menjelaskan bahwa batas waktu berhubungan dengan menunggu j
 - Program hanya menjalankan satu pemeriksaan pada satu waktu.
 - Kedua mode (`--once` dan rutin) harus mengambil kunci proses lintas-proses non-blocking sebelum bekerja. Gunakan fasilitas standar Python yang sesuai dengan OS; jika kunci sedang dipegang proses lain, proses baru tidak menjalankan pemeriksaan.
 - Berkas kunci runtime tidak berisi rahasia dan dikecualikan dari version control.
+- Kunci diambil dengan `fcntl.flock(LOCK_EX | LOCK_NB)` pada POSIX dan `msvcrt.locking(LK_NBLCK, 1)` pada Windows, dipegang selama proses hidup, dan dilepas otomatis saat proses berakhir. Jika kunci sedang dipegang, proses baru keluar dengan kode 1 tanpa menjalankan pemeriksaan.
 - Penjadwalan internal program menjadi satu-satunya pengatur jadwal setiap jam.
 - Tidak boleh sekaligus menggunakan penjadwalan internal dan penjadwalan berulang sistem operasi.
 - Jika program dijalankan menggunakan Penjadwal Tugas Windows, gunakan `MultipleInstancesPolicy = IgnoreNew`.
@@ -328,6 +343,7 @@ Python menyediakan penghitung waktu yang tidak terpengaruh perubahan jam sistem.
 - Hanya satu mekanisme penjadwalan yang aktif pada satu pemasangan.
 - Untuk pengujian manual di komputer produksi, layanan rutin harus dihentikan terlebih dahulu.
 - Cara sekali jalan tidak boleh otomatis mengirim laporan pengganti untuk jadwal yang terlewat.
+- `--once` keluar dengan kode 0 hanya jika pengiriman Telegram terkonfirmasi; pemeriksaan yang dibatalkan, pengiriman yang gagal, atau hasil belum terkonfirmasi keluar dengan kode 1. Argumen lain selain `--once` ditolak dengan kode 2.
 
 **Sumber kebenaran:** ketentuan fungsi program. Pelaksanaan pengelolaan jadwal Windows dan Ubuntu mengikuti dokumentasi masing-masing sistem operasi.
 
@@ -339,6 +355,7 @@ Python menyediakan penghitung waktu yang tidak terpengaruh perubahan jam sistem.
 
 - Windows menggunakan satu tugas Penjadwal Tugas yang berjalan ketika komputer mulai aktif.
 - Tugas menggunakan `IgnoreNew`.
+- Tugas menetapkan `ExecutionTimeLimit` = `PT0S` karena nilai bawaan Penjadwal Tugas menghentikan tugas setelah 72 jam, serta menetapkan `DisallowStartIfOnBatteries` dan `StopIfGoingOnBatteries` menjadi `false`.
 - Tugas hanya menjalankan program rutin, bukan menjalankan jadwal pemeriksaan per jam secara terpisah.
 - Ubuntu menggunakan satu layanan systemd.
 - systemd menggunakan `Restart=on-failure`.
@@ -347,7 +364,8 @@ Python menyediakan penghitung waktu yang tidak terpengaruh perubahan jam sistem.
 - systemd memiliki pembatasan jumlah pengulangan saat program gagal terus-menerus.
 - Program memeriksa penanda pemblokiran yang tersimpan sebelum mengakses Binance.
 - Jika penanda HTTP 418 masih ada, program langsung berhenti tanpa melakukan pengambilan data.
-- Setelah komputer dimulai ulang, jadwal pertama mengikuti pergantian jam UTC berikutnya.
+- Setelah komputer dimulai ulang, jadwal pertama mengikuti pergantian jam UTC berikutnya; jika jaringan belum siap, sinkronisasi waktu awal diulang sesuai US-001.
+- Akun layanan harus dapat menulis di folder program karena `state.json` ditulis secara atomik dengan berkas sementara dan penggantian berkas, serta `.instance.lock` dan `logs/` dibuat di sana.
 - Pemeriksaan yang sudah terlewat tidak dikirim sebagai laporan susulan.
 
 **Sumber kebenaran:**
@@ -379,6 +397,8 @@ Windows menyediakan pemicu saat komputer dimulai dan pengaturan perilaku proses 
 - Kunci Telegram dan informasi rahasia lainnya tidak boleh muncul dalam catatan.
 - Alamat pengiriman Telegram harus disamarkan apabila memuat kunci rahasia.
 - Pesan kesalahan dari pustaka tambahan harus diperiksa sebelum dicatat.
+- Setiap penangan catatan, termasuk keluaran layar, dipasangi penyaring yang menyamarkan kunci pengirim, pola `bot<angka>:<kunci>`, dan seluruh `telegram_chat_id` kecuali empat karakter terakhir.
+- Pencatat `urllib3` dan `requests` tidak boleh mengeluarkan tingkat DEBUG, karena tingkat tersebut dapat memuat alamat permintaan beserta kunci.
 
 **Sumber kebenaran:**
 
@@ -394,7 +414,7 @@ Python menyediakan `TimedRotatingFileHandler`, penggantian catatan berdasarkan t
 - `secrets.json` dibuat lokal dari `secrets.example.json` dan tidak boleh dimasukkan dalam berkas program yang dibagikan.
 - `secrets.json` tidak boleh dikirim ke tempat penyimpanan kode bersama.
 - Ubuntu menggunakan izin berkas `600`.
-- Windows membatasi hak membaca dan mengubah berkas untuk pengguna yang menjalankan program.
+- Windows membatasi hak berkas sehingga hanya akun yang menjalankan program (hak baca) dan Administrators (kendali penuh) yang dapat mengaksesnya, misalnya dengan `icacls`.
 - Akun yang menjalankan program harus memiliki hak membaca berkas rahasia.
 - Kunci tidak boleh ditampilkan melalui layar perintah teks.
 - Kunci tidak boleh ditulis di catatan.
@@ -424,7 +444,7 @@ Seluruh persyaratan fungsi berikut wajib dipenuhi. Tidak ada persyaratan opsiona
 | FR-10 | Memeriksa nilai transaksi.                                   | Minimal 20 juta USDT, termasuk nilai tepat 20 juta.            |
 | FR-11 | Memeriksa harga terakhir.                                    | Lebih besar dari nol.                                          |
 | FR-12 | Memeriksa perubahan harga.                                   | Harus dapat dibaca sebagai angka.                              |
-| FR-13 | Memeriksa waktu ringkasan.                                   | Tidak lebih dari lima menit dari acuan yang ditetapkan.        |
+| FR-13 | Memeriksa waktu ringkasan pasangan kandidat.                 | Tidak lebih dari lima menit dari estimasi waktu Binance, dengan toleransi 1 detik ke depan. |
 | FR-14 | Memeriksa kelengkapan data.                                  | Data wajib tersedia dan layak digunakan.                       |
 | FR-15 | Memastikan sepuluh pasangan berbeda.                         | Tidak ada pasangan berulang.                                   |
 | FR-16 | Menyusun peringkat terkuat.                                  | Lima perubahan tertinggi.                                      |
@@ -452,6 +472,12 @@ Seluruh persyaratan fungsi berikut wajib dipenuhi. Tidak ada persyaratan opsiona
 | FR-38 | Menggunakan alamat berkas lintas sistem operasi.             | Menggunakan fasilitas berkas bawaan Python.                    |
 | FR-39 | Menggunakan satu pustaka tambahan untuk komunikasi internet. | Pustaka yang sama untuk Binance dan Telegram.                  |
 | FR-40 | Memastikan versi bahan pendukung.                            | Setiap versi ditetapkan dan diuji sebelum pemasangan.          |
+| FR-41 | Menggunakan estimasi waktu Binance berbasis `time.monotonic()`. | Jadwal dan kebaruan tidak memakai jam komputer.               |
+| FR-42 | Tidak menghentikan layanan rutin karena satu putaran gagal.  | Putaran dibatalkan, proses menunggu batas jam berikutnya.     |
+| FR-43 | Mengulang sinkronisasi waktu awal.                           | Setiap 60 detik sampai berhasil (selain HTTP 429/418).        |
+| FR-44 | Membatasi waktu tunggu pengulangan Telegram.                 | Tidak melewati batas jam UTC berikutnya.                      |
+| FR-45 | Menyamarkan rahasia pada seluruh penangan catatan.           | Kunci dan pola `bot<angka>:<kunci>` tidak muncul.             |
+| FR-46 | Menetapkan versi Python minimum.                             | Python 3.10 atau lebih baru.                                  |
 
 **Acuan:** persyaratan pengambilan dan penyaringan mengikuti dokumentasi Binance; pengiriman mengikuti Telegram; pengaturan waktu, angka, dan catatan mengikuti Python; pengamanan kunci mengikuti OWASP; dan pengaktifan otomatis mengikuti dokumentasi Windows serta systemd.
 
@@ -468,7 +494,12 @@ binance-market-monitor/
 ├── state.example.json
 ├── requirements.txt
 ├── .gitignore
+├── README.md
 ├── .instance.lock       (dibuat saat runtime; tidak dibagikan)
+│
+├── deploy/
+│   ├── binance-market-monitor.service
+│   └── binance-market-monitor-task.xml
 │
 ├── logs/                (dibuat saat runtime; tidak dibagikan)
 │
@@ -476,7 +507,7 @@ binance-market-monitor/
     └── test_main.py
 ```
 
-Pada pemasangan lokal, pengelola menyalin `secrets.example.json` menjadi `secrets.json` dan `state.example.json` menjadi `state.json`. Kedua berkas runtime tersebut, folder `logs/`, dan `.instance.lock` tidak boleh masuk ke arsip distribusi atau version control.
+Pada pemasangan lokal, pengelola menyalin `secrets.example.json` menjadi `secrets.json` dan `state.example.json` menjadi `state.json`. Kedua berkas runtime tersebut, folder `logs/`, dan `.instance.lock` tidak boleh masuk ke arsip distribusi atau version control. Akun yang menjalankan program wajib dapat menulis di folder program, bukan hanya pada `state.json`, karena penulisan atomik membuat berkas sementara di folder yang sama dan `.instance.lock` serta `logs/` dibuat di sana.
 
 | Berkas             | Fungsi                                                                      | Ketentuan                                      |
 | ------------------ | --------------------------------------------------------------------------- | ---------------------------------------------- |
@@ -489,6 +520,8 @@ Pada pemasangan lokal, pengelola menyalin `secrets.example.json` menjadi `secret
 | `.instance.lock`   | Mencegah proses kedua berjalan bersamaan.                                  | Dibuat saat runtime; tidak menyimpan rahasia.  |
 | `requirements.txt` | Daftar bahan tambahan yang diperlukan.                                      | Versi harus ditentukan secara tepat.           |
 | `.gitignore`       | Mencegah berkas rahasia dan hasil pengoperasian ikut dibagikan.             | Wajib mencantumkan berkas rahasia dan catatan. |
+| `README.md`        | Panduan pemasangan, pemulihan HTTP 418, dan daftar periksa rilis.            | Aman dibagikan; tidak memuat rahasia.          |
+| `deploy/`          | Definisi layanan systemd dan tugas Windows.                                  | Hanya contoh dengan jalur yang diganti pengelola. |
 | `logs/`            | Penyimpanan catatan kegiatan.                                               | Maksimal tujuh berkas.                         |
 | `tests/`           | Pengujian fungsi utama.                                                     | Menggunakan fasilitas pengujian bawaan Python. |
 
@@ -551,6 +584,8 @@ Penulisan perubahan keadaan harus dilakukan secara atomik menggunakan berkas sem
 **Ketentuan:**
 
 - `top_n` dan `bottom_n` ditetapkan masing-masing lima dan tidak perlu diubah melalui pengaturan.
+- Nilai berikut adalah konstanta kode, bukan pengaturan: jumlah minimal pasangan 10, batas pesan Telegram 4.096 karakter, toleransi waktu ke depan 1.000 ms, dan jeda ulang sinkronisasi awal 60 detik.
+- Syarat `excluded_assets` tidak kosong berlaku untuk mode rutin dan `--once`. Berkas `settings.json` bawaan berisi daftar kosong, sehingga program sengaja menolak berjalan (kode 2) sampai pemilik mengisinya.
 - Acuan waktu selalu UTC dan tidak boleh diganti menjadi zona waktu lokal.
 - Jadwal pemeriksaan awal tetap 60 menit.
 - Nilai batas dapat diubah hanya apabila hasil pengujian ulang menunjukkan bahwa perubahan tersebut memang diperlukan.
@@ -648,6 +683,21 @@ Pengujian wajib mencakup:
 - Penanganan hasil pengiriman Telegram yang tidak pasti.
 - Pemeriksaan berkas rahasia.
 
+### **F. Perilaku Putaran Gagal dan Penghentian Proses**
+
+Kegagalan satu putaran tidak boleh mengakhiri layanan rutin. Jika proses berakhir setiap kali satu putaran dibatalkan, pembatasan pengaktifan systemd (`StartLimitBurst=3`) akan menghentikan layanan secara permanen, dan Windows tidak memiliki pengulangan otomatis.
+
+| Kejadian | Mode rutin | Mode `--once` |
+| -------- | ---------- | ------------- |
+| Putaran dibatalkan (data tidak sah, Binance gagal, HTTP 429) | Dicatat; menunggu batas jam UTC berikutnya. | Kode 1. |
+| Pengiriman Telegram gagal atau belum terkonfirmasi | Dicatat; menunggu batas jam berikutnya; tidak dikirim ulang. | Kode 1. |
+| Pengiriman Telegram terkonfirmasi | Menunggu batas jam berikutnya. | Kode 0. |
+| HTTP 418 | Penanda disimpan; kode 78. | Kode 78. |
+| Pengaturan, rahasia, atau state tidak sah | Kode 2 sebelum menghubungi Binance. | Kode 2. |
+| Kunci proses sedang dipegang proses lain | Kode 1. | Kode 1. |
+| Kesalahan internal tak terduga | Dicatat dengan penyamaran; kode 1. | Kode 1. |
+| SIGINT atau SIGTERM | Penghentian bersih; kode 0. | Kode 0. |
+
 # **7. Technical Considerations**
 
 Bagian ini menjadi panduan implementasi bagi pengembang. Nama layanan dan alamat pengambilan dipertahankan agar tidak terjadi salah pemahaman ketika program dibangun.
@@ -687,6 +737,12 @@ Gunakan `tickSize` dari `PRICE_FILTER` untuk menentukan jumlah angka desimal ket
 
 Binance secara eksplisit membedakan `pricePrecision` dan `tickSize`; `pricePrecision` tidak boleh dipakai sebagai pengganti ukuran perubahan harga.
 
+Aturan tampilan:
+
+- Skala harga = `max(0, -eksponen)` dari `tickSize` yang dinormalisasi dengan `Decimal.normalize()`. Contoh: `0.00100000` menjadi `0.001` (3 desimal); `10.00000000` menjadi `1E+1` (0 desimal).
+- Pembulatan tampilan memakai `ROUND_HALF_UP`. Persentase memakai satu desimal dengan tanda eksplisit; hasil yang menjadi nol ditampilkan `0.0%` tanpa tanda.
+- Nilai transaksi memakai `f"{nilai:,.2f}"` pada `Decimal` yang sudah dibulatkan: koma sebagai pemisah ribuan dan titik sebagai desimal, tidak bergantung pada locale.
+
 ## **7.3. Telegram**
 
 Alamat pengiriman:
@@ -707,7 +763,7 @@ Telegram mendokumentasikan `sendMessage`, jawaban keberhasilan, dan batas panjan
 
 ### **Template pesan**
 
-Contoh berikut menunjukkan susunan pesan. Nilai di dalam tanda kurung siku diganti dengan data dari putaran yang sedang diproses.
+Waktu pada baris kedua adalah `serverTime` putaran yang dipotong sampai menit dalam UTC. Contoh berikut menunjukkan susunan pesan. Nilai di dalam tanda kurung siku diganti dengan data dari putaran yang sedang diproses.
 
 ```text
 LAPORAN PASAR FUTURES BINANCE
@@ -738,6 +794,7 @@ Gunakan satu pustaka tambahan untuk seluruh komunikasi Binance dan Telegram, yai
 
 Ketentuan:
 
+- Program memerlukan Python 3.10 atau lebih baru karena `requests==2.34.2` menyatakan `Requires-Python >=3.10`; interpreter yang lebih lama ditolak dengan kode keluar 2.
 - Tidak memasang pustaka HTTP tambahan.
 - Versi pustaka harus ditentukan secara tepat.
 - Versi tersebut harus diuji di Windows dan Ubuntu.
@@ -763,6 +820,8 @@ Pengaturan:
 
 `TimedRotatingFileHandler` menyediakan penggantian berkas berdasarkan waktu, pengaturan UTC, dan pembatasan jumlah arsip.
 
+Setiap penangan catatan dipasangi penyaring penyamaran untuk kunci pengirim, pola `bot<angka>:<kunci>`, dan `telegram_chat_id` (hanya empat karakter terakhir yang tampil). Pencatat `urllib3` dan `requests` ditetapkan minimal `WARNING`.
+
 Untuk memastikan waktu dalam setiap baris catatan juga menggunakan UTC, pengaturan format waktu catatan harus secara eksplisit menggunakan waktu UTC, bukan hanya mengatur waktu penggantian berkas.
 
 ## **7.6. Pengamanan Kunci Telegram**
@@ -779,7 +838,13 @@ Berkas harus dimiliki pengguna yang menjalankan program.
 
 **Windows**
 
-Batasi akses berkas melalui pengaturan keamanan berkas sehingga hanya akun pemilik atau akun yang menjalankan program yang memiliki akses yang diperlukan.
+Batasi akses berkas sehingga hanya akun yang menjalankan program (hak baca) dan Administrators (kendali penuh) yang memiliki akses. Contoh:
+
+```
+icacls secrets.json /inheritance:r /grant:r "AKUN_PENJALAN:R" "BUILTIN\Administrators:F"
+```
+
+Jika tugas dijalankan sebagai akun lain, ganti `AKUN_PENJALAN` dengan akun tersebut.
 
 **Ketentuan tambahan:**
 
@@ -797,20 +862,72 @@ Windows menggunakan Penjadwal Tugas untuk menjalankan program secara otomatis ke
 
 ### **Ketentuan pemasangan**
 
-1. Siapkan Python dan bahan pendukung sesuai versi yang telah diuji.
+1. Siapkan Python 3.10 atau lebih baru, buat lingkungan virtual, dan pasang bahan pendukung dari `requirements.txt`.
 2. Salin program ke satu folder tetap.
-3. Isi `settings.json`.
-4. Buat `secrets.json` dengan kunci Telegram yang benar.
-5. Pastikan `state.json` dapat dibaca dan ditulis.
-6. Uji `python main.py --once`.
-7. Buat satu tugas pada Penjadwal Tugas Windows.
-8. Pilih pemicu ketika komputer mulai aktif.
-9. Jalankan `python main.py` tanpa pilihan `--once`.
-10. Atur `MultipleInstancesPolicy = IgnoreNew`.
-11. Pastikan program juga menggunakan `.instance.lock` lintas-proses; `IgnoreNew` hanya melindungi beberapa instans dari tugas terjadwal yang sama.
-12. Jangan membuat pemicu tambahan setiap jam.
-13. Jangan mengaktifkan pengulangan otomatis saat tugas gagal karena HTTP 418 harus tetap menghentikan program.
-14. Pastikan akun yang menjalankan tugas mempunyai hak membaca pengaturan dan kunci rahasia.
+3. Isi `settings.json`, termasuk `excluded_assets` yang telah ditinjau pemilik.
+4. Salin `secrets.example.json` menjadi `secrets.json` dan isi kunci Telegram yang benar.
+5. Salin `state.example.json` menjadi `state.json`. Pastikan akun penjalan dapat membaca dan menulis di folder program (untuk `state.json`, `.instance.lock`, dan `logs/`).
+6. Batasi `secrets.json` dengan `icacls` (Bagian 7.6).
+7. Uji `python main.py --once`.
+8. Daftarkan satu tugas dari `deploy/binance-market-monitor-task.xml` setelah mengganti jalur dan akun, misalnya `schtasks /Create /TN "BinanceMarketMonitor" /XML deploy\binance-market-monitor-task.xml /RU AKUN_PENJALAN /RP`.
+9. Jangan membuat pemicu tambahan setiap jam.
+10. Jangan mengaktifkan pengulangan otomatis saat tugas gagal karena HTTP 418 harus tetap menghentikan program.
+11. Program tetap menggunakan `.instance.lock` lintas-proses; `IgnoreNew` hanya melindungi beberapa instans dari tugas terjadwal yang sama.
+
+### **Contoh definisi tugas**
+
+```xml
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Binance Futures Market Monitor</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT2M</Delay>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>AKUN_PENJALAN</UserId>
+      <LogonType>Password</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\binance-market-monitor\.venv\Scripts\python.exe</Command>
+      <Arguments>C:\binance-market-monitor\main.py</Arguments>
+      <WorkingDirectory>C:\binance-market-monitor</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+```
+
+**Penjelasan pengaturan:**
+
+| Pengaturan | Fungsi |
+| ---------- | ------ |
+| `BootTrigger` dengan `Delay` | Menjalankan program ketika komputer mulai; jeda dua menit memberi waktu jaringan, tanpa menggantikan pengulangan sinkronisasi awal program. |
+| `MultipleInstancesPolicy=IgnoreNew` | Tidak menjalankan proses tambahan dari tugas yang sama. |
+| `ExecutionTimeLimit=PT0S` | Tanpa batas waktu. Nilai bawaan Penjadwal Tugas menghentikan tugas setelah 72 jam sehingga pemantauan berhenti diam-diam. |
+| `DisallowStartIfOnBatteries=false` dan `StopIfGoingOnBatteries=false` | Nilai bawaannya `true`; tanpa perubahan ini program tidak mulai atau berhenti pada komputer jinjing yang memakai baterai. |
+| Tidak ada `RestartOnFailure` | HTTP 418 dan kegagalan lain ditangani pengelola; pengulangan otomatis tidak boleh melewati penanda penghentian. |
+| Tidak ada pemicu waktu | Jadwal per jam dikelola oleh program. |
 
 Penjadwal Tugas menyediakan pemicu saat komputer aktif, pengaturan beberapa proses, serta pilihan menjalankan kembali tugas setelah kegagalan. Untuk kebutuhan ini, pengulangan otomatis saat gagal tidak diaktifkan agar aturan HTTP 418 tetap dipatuhi.
 
@@ -828,18 +945,20 @@ Ubuntu menggunakan systemd untuk menjalankan program secara otomatis ketika komp
 
 ### **Ketentuan pemasangan**
 
-1. Pasang Python dan bahan pendukung dengan versi yang telah diuji.
-2. Siapkan folder program.
-3. Isi `settings.json`.
-4. Isi `secrets.json`.
-5. Batasi akses `secrets.json`.
-6. Pastikan `state.json` dapat dibaca dan ditulis oleh pengguna layanan.
-7. Uji `python main.py --once`.
-8. Buat satu layanan systemd.
+1. Pasang Python 3.10 atau lebih baru dan bahan pendukung dengan versi yang telah diuji (`python3 -m venv .venv` lalu `pip install -r requirements.txt`).
+2. Siapkan folder program dan akun layanan, misalnya `sudo useradd --system --no-create-home binance-monitor`.
+3. Isi `settings.json`, termasuk `excluded_assets` yang telah ditinjau pemilik.
+4. Salin `secrets.example.json` menjadi `secrets.json` dan isi kunci Telegram; salin `state.example.json` menjadi `state.json`.
+5. Batasi akses `secrets.json` dengan `chmod 600`.
+6. Pastikan pengguna layanan dapat membaca dan menulis di folder program (untuk `state.json` atomik, `.instance.lock`, dan `logs/`), misalnya `sudo chown -R binance-monitor:binance-monitor /opt/binance-market-monitor`.
+7. Uji `python main.py --once` sebagai pengguna layanan.
+8. Salin `deploy/binance-market-monitor.service` ke `/etc/systemd/system/`.
 9. Aktifkan layanan ketika komputer dimulai.
 10. Jangan membuat penjadwalan kedua menggunakan Cron.
 
 ### **Contoh berkas layanan**
+
+Berkas ini disediakan sebagai `deploy/binance-market-monitor.service`.
 
 ```
 [Unit]
@@ -895,7 +1014,9 @@ Tetapkan kode berikut:
 | 2    | Pengaturan atau state wajib tidak sah/tidak tersedia. | Harus diperbaiki sebelum dijalankan kembali.        |
 | 78   | Binance memberikan HTTP 418.                 | Berhenti dan tidak boleh dimulai kembali otomatis.  |
 
-Kode 78 dipilih sebagai penanda internal program. Pengecualian pengulangan menggunakan kode yang sama harus sudah diuji sebelum pemasangan.
+Kode 78 bernilai sama dengan `EX_CONFIG` pada `sysexits.h`, tetapi di program ini dipakai sebagai penanda khusus penghentian lokal HTTP 418 (kesalahan pengaturan memakai kode 2). Pengecualian pengulangan menggunakan kode yang sama harus sudah diuji sebelum pemasangan.
+
+Kode 1 hanya dipakai untuk kegagalan yang tidak dapat dilanjutkan, misalnya kunci proses sedang dipegang atau kesalahan internal tak terduga. Pembatalan satu putaran pada mode rutin tidak mengakhiri proses (Bagian 6.F); jika tidak, `StartLimitBurst=3` dapat menghentikan layanan secara permanen setelah tiga putaran gagal.
 
 ### **Perintah pengaktifan**
 
@@ -972,6 +1093,16 @@ Seluruh pengujian berikut wajib lulus.
 | 38  | Kunci rahasia                                     | Tidak ditemukan dalam catatan dan berkas program yang dibagikan.      |
 | 39  | Windows                                           | Seluruh pengujian wajib lulus.                                        |
 | 40  | Ubuntu                                            | Seluruh pengujian wajib lulus.                                        |
+| 41  | `closeTime` sedikit lebih baru dari `serverTime` (≤ 1 detik) | Putaran tidak dibatalkan.                                          |
+| 42  | `closeTime` kandidat melewati toleransi masa depan | Pemeriksaan dibatalkan.                                              |
+| 43  | Kontrak sepi dengan `closeTime` usang (di luar kandidat) | Putaran tidak dibatalkan.                                     |
+| 44  | Putaran dibatalkan pada mode rutin                | Proses tetap berjalan dan menunggu batas jam berikutnya.              |
+| 45  | Sinkronisasi waktu awal gagal (jaringan belum siap) | Diulang setiap 60 detik sampai berhasil.                           |
+| 46  | `retry_after` melewati batas jam berikutnya       | Tidak diulang; dicatat `retry_window_exceeded`.                       |
+| 47  | Pencatat DEBUG `urllib3` dengan alamat Telegram   | Kunci tidak muncul di catatan.                                        |
+| 48  | Python 3.10                                       | Seluruh pengujian wajib lulus.                                        |
+| 49  | Definisi tugas Windows                            | `IgnoreNew`, `PT0S`, tanpa pengaturan baterai yang membatasi, tanpa `RestartOnFailure`. |
+| 50  | Penghentian bersih (SIGTERM/SIGINT)               | Kode 0 dan kunci dilepas.                                             |
 
 ### **Bukti pengujian yang wajib disimpan**
 
@@ -987,6 +1118,8 @@ Pengembang harus menyediakan bukti:
 8. Bukti penanda pemblokiran tetap ada setelah komputer dimulai ulang.
 9. Bukti jumlah berkas catatan tidak melebihi tujuh.
 10. Bukti program berjalan di Windows dan Ubuntu.
+11. Hasil uji langsung `--once` yang mencatat selisih `closeTime` terhadap `serverTime` (terkecil, terbesar, median) dan mengonfirmasi bahwa toleransi 1 detik cukup. Jika data langsung menunjukkan selisih yang tidak sesuai, nilai toleransi atau ruang lingkup pemeriksaan ditinjau ulang sebelum rilis.
+12. Bukti tugas Windows tetap berjalan lebih dari 72 jam dan layanan systemd tidak berhenti setelah beberapa putaran dibatalkan.
 
 Data pengujian dapat disimpan sebagai contoh buatan untuk menguji penghitungan dan penyaringan. Jangan menggunakan contoh tersebut sebagai bukti bahwa pengambilan data Binance benar-benar berhasil.
 
@@ -1021,7 +1154,7 @@ Seluruh pertanyaan terbuka pada PRD awal ditetapkan sebagai berikut.
 | 2 | Bagaimana daftar pengecualian? | Wajib diisi dan ditinjau pemilik berdasarkan kontrak yang tersedia saat pemasangan; tidak boleh kosong untuk mode rutin. |
 | 3 | Apakah batas transaksi menggunakan `>=`? | Ya. Minimal 20 juta USDT termasuk nilai tepat 20 juta. |
 | 4 | Bagaimana jeda pengulangan Telegram? | Maksimal tiga pengulangan dengan jeda default 5, 10, dan 20 detik; `retry_after` Telegram tidak boleh dipersingkat. |
-| 5 | Bagaimana format waktu laporan? | Format bahasa Indonesia, misalnya `01 Desember 2026 | 00:00 UTC`. |
+| 5 | Bagaimana format waktu laporan? | Format bahasa Indonesia, misalnya `01 Desember 2026 \| 00:00 UTC`. |
 | 6 | Bagaimana penjadwalan Windows dan Ubuntu? | Program menjalankan jadwal internal; Task Scheduler dan systemd hanya menjalankan proses rutin saat komputer aktif. |
 | 7 | Bagaimana mencegah pemeriksaan ganda? | Gunakan satu proses layanan, kebijakan Task Scheduler/systemd, dan `.instance.lock` lintas-proses. |
 | 8 | Apakah 15 detik merupakan batas waktu total? | Tidak. Batas Requests berlaku untuk koneksi dan menunggu data; bukan jaminan durasi total seluruh unduhan. |
@@ -1029,6 +1162,13 @@ Seluruh pertanyaan terbuka pada PRD awal ditetapkan sebagai berikut.
 | 10 | Apa yang terjadi jika hasil pengiriman Telegram tidak diketahui? | Catat sebagai belum terkonfirmasi dan jangan kirim ulang otomatis. |
 | 11 | Apakah `closeTime` membuktikan transaksi terakhir berusia kurang dari lima menit? | Tidak. Pemeriksaan hanya membandingkan `closeTime` ringkasan dengan `serverTime`. |
 | 12 | Apakah HTTP 418 boleh dimulai kembali setelah komputer reboot? | Tidak selama penanda lokal masih ada; pengelola harus menghapusnya secara manual setelah peninjauan. |
+| 13 | Pasangan mana yang diperiksa kebaruannya? | Hanya pasangan kandidat peringkat (setelah penyaringan keabsahan dan nilai transaksi). Pasangan yang dikeluarkan tidak membatalkan putaran. |
+| 14 | Terhadap apa `closeTime` dibandingkan? | Estimasi waktu Binance (`serverTime` ditambah selisih `time.monotonic()`), dengan toleransi 1 detik ke masa depan. |
+| 15 | Apa waktu pada laporan? | `serverTime` putaran yang dipotong sampai menit (UTC), format `DD NamaBulan YYYY \| HH:MM UTC`. |
+| 16 | Apakah kegagalan satu putaran menghentikan layanan rutin? | Tidak. Putaran dibatalkan, proses menunggu batas jam berikutnya. |
+| 17 | Apa yang terjadi jika jaringan belum siap saat komputer menyala? | Sinkronisasi waktu awal diulang setiap 60 detik sampai berhasil. |
+| 18 | Bagaimana dengan kontrak `TRADIFI_PERPETUAL`? | Tidak dipertimbangkan; hanya `PERPETUAL` yang dipantau. |
+| 19 | Apakah `excluded_assets` kosong boleh pada `--once`? | Tidak; syarat berlaku untuk kedua mode. |
 
 # **13. Sumber Kebenaran dan Referensi Resmi**
 
@@ -1048,6 +1188,10 @@ Seluruh pengembangan dan pengujian harus mengacu pada dokumentasi resmi berikut.
 | 10 | [Microsoft — MultipleInstancesPolicy](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-multipleinstancespolicy-settingstype-element) | Pencegahan beberapa instans dari tugas Windows yang sama. |
 | 11 | [systemd — Service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) | `Restart`, `RestartSec`, dan `RestartPreventExitStatus`. |
 | 12 | [systemd — Unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) | `StartLimitIntervalSec` dan `StartLimitBurst`. |
+| 13 | [Microsoft — ExecutionTimeLimit](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-executiontimelimit-settingstype-element) | `PT0S` untuk tugas tanpa batas waktu; nilai bawaan 72 jam; pengaturan baterai pada `settingsType`. |
+| 14 | [Python — fcntl](https://docs.python.org/3/library/fcntl.html) dan [msvcrt](https://docs.python.org/3/library/msvcrt.html) | Kunci berkas non-blocking pada POSIX dan Windows. |
+| 15 | [Python — signal](https://docs.python.org/3/library/signal.html) | Penanganan SIGINT dan SIGTERM. |
+| 16 | [PyPI — requests 2.34.2](https://pypi.org/project/requests/2.34.2/) | Versi terpasang dan syarat `Requires-Python >=3.10`. |
 
 # **14. Ketentuan Akhir Pengembangan**
 
@@ -1072,3 +1216,23 @@ Dokumen ini menjadi acuan pembangunan, pengujian, dan pemasangan program.
 - Memiliki perlindungan terhadap pembatasan dan pemblokiran Binance.
 - Memiliki pengelolaan kegagalan pengiriman Telegram.
 - Memiliki penanda pemblokiran agar program tidak berjalan kembali secara otomatis setelah HTTP 418.
+- Python 3.10 atau lebih baru.
+- Satu kunci proses lintas-sistem operasi dan satu definisi layanan per sistem operasi, disediakan di folder `deploy/`.
+- Satu `README.md` sebagai panduan pemasangan, pemulihan HTTP 418, dan daftar periksa rilis.
+- Kegagalan satu putaran tidak menghentikan layanan rutin.
+
+# **15. Catatan Revisi Audit**
+
+Revisi ini memperbaiki PRD dan daftar tugas berdasarkan audit. Rincian temuan, alasan, dan pemetaan tugas lama ke tugas baru berada di `tasks/audit-prd-binance-futures-market-monitor.md`.
+
+| Area | Perubahan |
+| ---- | --------- |
+| Kebaruan data (US-005) | Dibandingkan dengan estimasi waktu Binance dan toleransi 1 detik; hanya untuk pasangan kandidat. |
+| Waktu laporan (US-001, US-008) | Didefinisikan sebagai `serverTime` dipotong menit; aturan bangun lebih awal dan terlambat. |
+| Siklus hidup proses (Bagian 6.F) | Putaran gagal tidak mengakhiri proses; kode keluar dipetakan per kejadian. |
+| Sinkronisasi awal (US-001) | Diulang setiap 60 detik jika jaringan belum siap. |
+| Telegram (US-009) | Pengulangan tidak melewati batas jam berikutnya. |
+| Pencatatan (US-015) | Penyaring penyamaran di semua penangan; DEBUG `urllib3` dilarang. |
+| Penerapan (Bagian 8, 9) | `ExecutionTimeLimit=PT0S`, pengaturan baterai, izin tulis folder, berkas `deploy/` dan `README.md`. |
+| Versi Python | Minimal 3.10. |
+| Daftar tugas | 13 tugas dipecah menjadi 16 tugas yang lebih kecil dan berurutan sesuai ketergantungan. |
