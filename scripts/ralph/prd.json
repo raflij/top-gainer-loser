@@ -109,7 +109,7 @@
         "Unit tests in tests/test_ai_client.py cover exact URL preservation, mutually exclusive auth headers, optional anthropic-version header, structured output on/off, repair and single-direction replacement prompts, strict Decimal/duplicate-key JSON parsing, refusal/truncation/tool_use rejection, deadline capping, and secret redaction."
       ],
       "priority": 6,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {

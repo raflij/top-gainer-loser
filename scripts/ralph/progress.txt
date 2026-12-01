@@ -57,3 +57,13 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
   - Aligning `markPriceKlines` `startTime` down to `(analysis_time_ms // 60_000) * 60_000` ensures the 1m candle overlapping `analysis_time_ms` is always returned by Binance.
   - `CandidateVerificationResult.status_label` returns `"LOLOS"` or `"GAGAL"` for direct use in US-008 report rendering.
 ---
+
+## 2026-12-01 - US-006
+- Implemented `analyzer/ai_client.py` with `AIClient`, `AIMessageResult`, `AI_RESPONSE_JSON_SCHEMA`, `parse_strict_model_json`, `serialize_analysis_context`, `build_system_prompt`, `build_initial_prompt`, `build_repair_prompt`, `build_replacement_prompt`, and typed errors (`AIClientError`, `AIDeadlineExceededError`, `AICallLimitError`, `AIRequestError`, `AIResponseError`).
+- Enforced exact `ai_messages_url` preservation, mutually exclusive `x-api-key` or `Authorization: Bearer` headers, optional `anthropic-version`, optional `output_config.format` structured output schema, strict `Decimal`/`int` JSON parsing with duplicate-key and `NaN`/`Infinity` rejection, `stop_reason == 'end_turn'` validation, `min(ai_timeout_seconds, remaining_deadline_seconds)` timeout capping, max 2 AI calls per analysis, and secret redaction.
+- Added unit tests in `tests/test_ai_client.py` (5 tests covering URL/auth/header/structured-output behavior, untrusted-data prompt boundaries with zero depth/secrets, repair and single-direction replacement prompts, strict JSON parsing, envelope rejections, 2-call limit, no 4xx retry, deadline expiry, and secret redaction).
+- Files changed: `analyzer/ai_client.py`, `tests/test_ai_client.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - `json.loads(..., parse_constant=...)` is needed alongside `object_pairs_hook` and `parse_float=Decimal` because Python's `json.loads` accepts `NaN`, `Infinity`, and `-Infinity` by default.
+  - `build_replacement_prompt` instructs the model to return `null` for the locked direction so US-007's validator can distinguish unrequested/locked directions from invalid omissions.
+---
