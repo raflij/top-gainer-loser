@@ -36,11 +36,34 @@ directory.
 - The state file is replaced atomically through `tempfile.mkstemp()` in the
   same directory plus `os.replace()`. Write permission on the project
   directory is required, not only on the state file.
+- `main.RuntimeStateStore` owns the runtime state. Change it only through
+  `store.replace(**changes)`, which writes the file before it updates the
+  in-memory copy. `RunContext.state` is a property that reads the store.
 - Log through `setup.events` (a `main.MonitorLogger`), never through a raw
   `logging.getLogger(...)` call, so the redaction filter always applies.
 - `sanitize_exception()` reduces an exception to its class plus a masked
   message. Never log a `requests` exception directly; a Telegram request URL
   carries the bot token.
+
+## Binance client
+
+Every Binance request goes through `main.BinanceClient.get()`. The client owns
+the load usage header (`X-MBX-USED-WEIGHT-<digits><letter>`, never the bare
+`X-MBX-USED-WEIGHT`) and the two control states:
+
+- A failure cancels the round. The client keeps the first failure and re-raises
+  it for every later request of that round, so nothing is ever repeated. Call
+  `client.begin_round()` before the first request of a round.
+- HTTP 429 raises `BinanceRateLimited`. A valid `Retry-After` becomes
+  `next_fetch_not_before_utc`, measured from the synchronized host UTC clock.
+  An absent or invalid header stores nothing.
+- HTTP 418 raises `BinanceHalt` after storing the local halt marker. The
+  program then exits with code 78 and the marker is cleared only by the owner.
+
+A stored wait is evaluated once per process against the host UTC clock and is
+then measured with `time.monotonic()`. The client takes injectable `session`,
+`monotonic`, `utc_now`, and `sleep` callables so the tests never touch the
+network or the real clock.
 
 ## Startup order
 
@@ -58,6 +81,8 @@ work item lands.
 - To prove "no request was made", use `RecordedHttpCalls` in
   `tests/test_main.py`. It patches `requests.get`, `requests.request`, and
   `requests.Session.request`, so the proof holds for any client implementation.
+- The Binance client tests use `FakeSession` and `FakeResponse` in
+  `tests/test_main.py` plus an injected clock, so they never reach Binance.
 - On Windows, `msvcrt.locking` locks from the current file position, so
   `os.lseek` must reset it before every call. The locked byte cannot be read
   while the lock is held.

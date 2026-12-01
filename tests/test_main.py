@@ -1099,6 +1099,20 @@ class StartupSequenceTests(unittest.TestCase):
         self.assertFalse(context.options.once)
         self.assertEqual(context.settings.check_interval_minutes, 60)
         self.assertFalse(context.state.binance_418_halt)
+        self.assertIsNotNone(context.binance)
+
+    def test_the_context_state_follows_the_store(self):
+        self.write_state(self.valid_state())
+        self.patch_paths()
+        captured = {}
+
+        def runner(context):
+            context.store.replace(binance_418_halt=True)
+            captured["context"] = context
+            return main.EXIT_CODE_SUCCESS
+
+        main.main([], runner=runner)
+        self.assertTrue(captured["context"].state.binance_418_halt)
 
     def test_a_held_lock_stops_the_run_with_exit_code_one(self):
         self.write_state(self.valid_state())
@@ -1449,6 +1463,567 @@ class CleanShutdownTests(unittest.TestCase):
         with main.shutdown_on_signal():
             self.assertNotEqual(signal.getsignal(signal.SIGINT), before)
         self.assertEqual(signal.getsignal(signal.SIGINT), before)
+
+
+class FakeResponse:
+    """A minimal stand-in for a requests response."""
+
+    def __init__(self, status_code=200, payload=None, headers=None, body=None):
+        self.status_code = status_code
+        self.headers = dict(headers or {})
+        self._payload = payload
+        self._body = body
+
+    def json(self):
+        if self._body is not None:
+            raise ValueError("no JSON object could be decoded")
+        return self._payload
+
+
+class FakeSession:
+    """A requests session stand-in that records every call."""
+
+    def __init__(self, responses=None, error=None):
+        self.responses = list(responses or [])
+        self.error = error
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append({"url": url, "params": params, "timeout": timeout})
+        if self.error is not None:
+            raise self.error
+        if not self.responses:
+            raise AssertionError("no answer was prepared for %s" % url)
+        answer = self.responses.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class BinanceClientTests(unittest.TestCase):
+    """The Binance client applies the timeout, reads the usage header, and
+    turns HTTP 429 and HTTP 418 into the documented control states."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.log_directory = self.directory / "logs"
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.log_directory, console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.state_path = self.directory / "state.json"
+        self.clock = {"monotonic": 1000.0, "utc": datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)}
+        self.slept = []
+        self.store = main.RuntimeStateStore(
+            path=self.state_path, state=main.RuntimeState()
+        )
+        main.write_state(self.state_path, self.store.state)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def monotonic(self):
+        return self.clock["monotonic"]
+
+    def utc_now(self):
+        return self.clock["utc"]
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.clock["monotonic"] += seconds
+
+    def client(self, session):
+        return main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=self.monotonic,
+            utc_now=self.utc_now,
+            sleep=self.sleep,
+        )
+
+    def read_log(self):
+        return (self.log_directory / main.LOG_FILE_NAME).read_text(encoding="utf-8")
+
+    # -- timeout ----------------------------------------------------------
+
+    def test_the_configured_timeout_is_the_single_request_timeout(self):
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        self.client(session).get("/fapi/v1/time")
+        self.assertEqual(session.calls[0]["timeout"], 15)
+        self.assertEqual(session.calls[0]["url"], "https://fapi.binance.com/fapi/v1/time")
+
+    def test_no_parameter_is_sent_when_none_is_given(self):
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        self.client(session).get("/fapi/v1/ticker/24hr")
+        self.assertIsNone(session.calls[0]["params"])
+
+    def test_a_timeout_cancels_the_round(self):
+        import requests
+
+        session = FakeSession(
+            error=requests.exceptions.ReadTimeout("read timed out")
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.reason, "binance_timeout")
+
+    def test_a_connection_error_cancels_the_round(self):
+        import requests
+
+        session = FakeSession(
+            error=requests.exceptions.ConnectionError("connection refused")
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.reason, "binance_connection_error")
+
+    def test_a_failed_request_is_never_repeated(self):
+        import requests
+
+        session = FakeSession(
+            error=requests.exceptions.ConnectionError("connection refused")
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError):
+            client.get("/fapi/v1/time")
+        with self.assertRaises(main.BinanceRequestError):
+            client.get("/fapi/v1/exchangeInfo")
+        self.assertEqual(len(session.calls), 1)
+
+    # -- usage header -----------------------------------------------------
+
+    def test_the_usage_header_name_and_value_are_recorded(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    payload={"serverTime": 1},
+                    headers={"X-MBX-USED-WEIGHT-1M": "12"},
+                )
+            ]
+        )
+        response = self.client(session).get("/fapi/v1/time")
+        self.assertEqual(response.usage_header, "X-MBX-USED-WEIGHT-1M")
+        self.assertEqual(response.usage_value, "12")
+        self.assertIn("X-MBX-USED-WEIGHT-1M", self.read_log())
+        self.assertIn("12", self.read_log())
+
+    def test_a_missing_usage_header_does_not_invalidate_the_data(self):
+        session = FakeSession([FakeResponse(payload={"serverTime": 42})])
+        response = self.client(session).get("/fapi/v1/time")
+        self.assertIsNone(response.usage_header)
+        self.assertIsNone(response.usage_value)
+        self.assertEqual(response.payload, {"serverTime": 42})
+
+    def test_the_bare_weight_header_is_not_read(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    payload={"serverTime": 1},
+                    headers={"X-MBX-USED-WEIGHT": "99"},
+                )
+            ]
+        )
+        response = self.client(session).get("/fapi/v1/time")
+        self.assertIsNone(response.usage_header)
+
+    def test_a_header_with_another_interval_is_read(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    payload={"serverTime": 1},
+                    headers={"X-MBX-USED-WEIGHT-1H": "7"},
+                )
+            ]
+        )
+        response = self.client(session).get("/fapi/v1/time")
+        self.assertEqual(response.usage_header, "X-MBX-USED-WEIGHT-1H")
+        self.assertEqual(response.usage_value, "7")
+
+    # -- other statuses ---------------------------------------------------
+
+    def test_status_403_cancels_the_round(self):
+        session = FakeSession([FakeResponse(status_code=403)])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.reason, "binance_http_status_403")
+
+    def test_status_408_cancels_the_round(self):
+        session = FakeSession([FakeResponse(status_code=408)])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.reason, "binance_http_status_408")
+
+    def test_status_500_cancels_the_round(self):
+        session = FakeSession([FakeResponse(status_code=500)])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.reason, "binance_http_status_500")
+
+    def test_an_unreadable_body_cancels_the_round(self):
+        session = FakeSession([FakeResponse(body="not json")])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.reason, "binance_unreadable_response")
+
+    # -- HTTP 429 ---------------------------------------------------------
+
+    def test_429_with_a_valid_retry_after_stores_the_wait(self):
+        session = FakeSession(
+            [FakeResponse(status_code=429, headers={"Retry-After": "60"})]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRateLimited) as caught:
+            client.get("/fapi/v1/time")
+        self.assertEqual(caught.exception.retry_after, 60)
+        stored = main.load_state(self.state_path)
+        self.assertEqual(
+            stored.next_fetch_not_before_utc,
+            datetime(2026, 12, 1, 10, 1, tzinfo=timezone.utc),
+        )
+
+    def test_429_without_a_retry_after_stores_nothing(self):
+        session = FakeSession([FakeResponse(status_code=429)])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRateLimited) as caught:
+            client.get("/fapi/v1/time")
+        self.assertIsNone(caught.exception.retry_after)
+        self.assertIsNone(
+            main.load_state(self.state_path).next_fetch_not_before_utc
+        )
+
+    def test_429_with_a_malformed_retry_after_stores_nothing(self):
+        for value in ("soon", "-5", "12.5", "", "1e3"):
+            with self.subTest(value=value):
+                session = FakeSession(
+                    [FakeResponse(status_code=429, headers={"Retry-After": value})]
+                )
+                client = self.client(session)
+                with self.assertRaises(main.BinanceRateLimited) as caught:
+                    client.get("/fapi/v1/time")
+                self.assertIsNone(caught.exception.retry_after)
+                self.assertIsNone(
+                    main.load_state(self.state_path).next_fetch_not_before_utc
+                )
+
+    def test_429_stops_the_further_requests_of_the_round(self):
+        session = FakeSession(
+            [
+                FakeResponse(status_code=429, headers={"Retry-After": "60"}),
+                FakeResponse(payload={"symbols": []}),
+            ]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRateLimited):
+            client.get("/fapi/v1/time")
+        with self.assertRaises(main.BinanceRateLimited):
+            client.get("/fapi/v1/exchangeInfo")
+        self.assertEqual(len(session.calls), 1)
+
+    def test_429_from_the_time_endpoint_stores_the_wait(self):
+        session = FakeSession(
+            [FakeResponse(status_code=429, headers={"Retry-After": "30"})]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRateLimited):
+            client.get("/fapi/v1/time")
+        self.assertEqual(
+            main.load_state(self.state_path).next_fetch_not_before_utc,
+            datetime(2026, 12, 1, 10, 0, 30, tzinfo=timezone.utc),
+        )
+
+    def test_a_new_round_may_start_after_a_rate_limit(self):
+        session = FakeSession(
+            [
+                FakeResponse(status_code=429, headers={"Retry-After": "60"}),
+                FakeResponse(payload={"serverTime": 1}),
+            ]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRateLimited):
+            client.get("/fapi/v1/time")
+        client.begin_round()
+        self.clock["monotonic"] += 60
+        response = client.get("/fapi/v1/time")
+        self.assertEqual(response.payload, {"serverTime": 1})
+
+    # -- the wait ---------------------------------------------------------
+
+    def test_no_request_is_sent_while_the_wait_is_active(self):
+        self.store.replace(
+            next_fetch_not_before_utc=datetime(2026, 12, 1, 10, 1, tzinfo=timezone.utc)
+        )
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        client = self.client(session)
+        client.get("/fapi/v1/time")
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(self.slept, [60.0])
+
+    def test_the_wait_is_measured_with_the_monotonic_counter(self):
+        """The remaining wait follows the monotonic counter, not the wall clock."""
+        self.store.replace(
+            next_fetch_not_before_utc=datetime(2026, 12, 1, 10, 1, tzinfo=timezone.utc)
+        )
+
+        def backward_wall_clock_sleep(seconds):
+            self.slept.append(seconds)
+            self.clock["monotonic"] += seconds
+            # The wall clock moves an hour back while the program waits. The
+            # wait was measured once, so it must not grow because of it.
+            self.clock["utc"] = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        client = main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=self.monotonic,
+            utc_now=self.utc_now,
+            sleep=backward_wall_clock_sleep,
+        )
+        client.get("/fapi/v1/time")
+        self.assertEqual(self.slept, [60.0])
+        self.assertEqual(len(session.calls), 1)
+
+    def test_the_wait_is_cleared_before_the_first_request_after_it_elapsed(self):
+        self.store.replace(
+            next_fetch_not_before_utc=datetime(2026, 12, 1, 10, 1, tzinfo=timezone.utc)
+        )
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        client = self.client(session)
+        client.get("/fapi/v1/time")
+        self.assertIsNone(
+            main.load_state(self.state_path).next_fetch_not_before_utc
+        )
+
+    def test_the_stored_wait_survives_a_restart(self):
+        self.store.replace(
+            next_fetch_not_before_utc=datetime(2026, 12, 1, 10, 1, tzinfo=timezone.utc)
+        )
+        reloaded = main.RuntimeStateStore(
+            path=self.state_path, state=main.load_state(self.state_path)
+        )
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        client = main.BinanceClient(
+            self.settings,
+            reloaded,
+            self.setup.events,
+            session=session,
+            monotonic=self.monotonic,
+            utc_now=self.utc_now,
+            sleep=self.sleep,
+        )
+        client.get("/fapi/v1/time")
+        self.assertEqual(self.slept, [60.0])
+        self.assertEqual(len(session.calls), 1)
+
+    def test_an_elapsed_stored_wait_sends_the_request_right_away(self):
+        self.store.replace(
+            next_fetch_not_before_utc=datetime(2026, 12, 1, 9, 59, tzinfo=timezone.utc)
+        )
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        client = self.client(session)
+        client.get("/fapi/v1/time")
+        self.assertEqual(self.slept, [])
+        self.assertEqual(len(session.calls), 1)
+        self.assertIsNone(
+            main.load_state(self.state_path).next_fetch_not_before_utc
+        )
+
+    # -- HTTP 418 ---------------------------------------------------------
+
+    def test_418_stores_the_halt_marker(self):
+        session = FakeSession([FakeResponse(status_code=418)])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceHalt):
+            client.get("/fapi/v1/time")
+        stored = main.load_state(self.state_path)
+        self.assertTrue(stored.binance_418_halt)
+        self.assertEqual(
+            stored.blocked_at_utc, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        )
+        self.assertIsNone(stored.blocked_until_utc)
+
+    def test_418_with_a_retry_after_stores_the_blocked_until_moment(self):
+        session = FakeSession(
+            [FakeResponse(status_code=418, headers={"Retry-After": "120"})]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceHalt):
+            client.get("/fapi/v1/time")
+        stored = main.load_state(self.state_path)
+        self.assertTrue(stored.binance_418_halt)
+        self.assertEqual(
+            stored.blocked_until_utc, datetime(2026, 12, 1, 10, 2, tzinfo=timezone.utc)
+        )
+
+    def test_418_stops_the_further_requests_of_the_round(self):
+        session = FakeSession(
+            [FakeResponse(status_code=418), FakeResponse(payload={"symbols": []})]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceHalt):
+            client.get("/fapi/v1/time")
+        with self.assertRaises(main.BinanceHalt):
+            client.get("/fapi/v1/exchangeInfo")
+        self.assertEqual(len(session.calls), 1)
+
+    def test_the_halt_marker_stays_after_the_blocked_until_moment(self):
+        session = FakeSession(
+            [FakeResponse(status_code=418, headers={"Retry-After": "120"})]
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceHalt):
+            client.get("/fapi/v1/time")
+        self.clock["utc"] = datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc)
+        stored = main.load_state(self.state_path)
+        self.assertTrue(stored.binance_418_halt)
+        self.assertLess(
+            stored.blocked_until_utc,
+            datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc),
+        )
+
+    # -- the log ----------------------------------------------------------
+
+    def test_the_request_timing_and_status_are_logged(self):
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        self.client(session).get("/fapi/v1/time")
+        content = self.read_log()
+        self.assertIn("binance request", content)
+        self.assertIn("/fapi/v1/time", content)
+        self.assertIn("status=200", content)
+
+    def test_the_request_body_is_never_logged(self):
+        session = FakeSession([FakeResponse(payload={"serverTime": 1})])
+        self.client(session).get("/fapi/v1/time")
+        self.assertNotIn("serverTime", self.read_log())
+
+    def test_the_cancellation_reason_is_logged(self):
+        session = FakeSession([FakeResponse(status_code=403)])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError):
+            client.get("/fapi/v1/time")
+        self.assertIn("round cancelled", self.read_log())
+        self.assertIn("binance_http_status_403", self.read_log())
+
+
+class BinanceHaltPropagationTests(unittest.TestCase):
+    """A halt raised during the run ends the program with exit code 78."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings_path = self.directory / "settings.json"
+        self.settings_path.write_text(json.dumps(VALID_SETTINGS), encoding="utf-8")
+        self.secrets_path = self.directory / "secrets.json"
+        self.secrets_path.write_text(
+            json.dumps(
+                {
+                    "telegram_bot_token": "123456789:AAH0aVeryLongTokenValue_0123456789",
+                    "telegram_chat_id": "-1001234567890",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.state_path = self.directory / "state.json"
+        self.state_path.write_text(
+            json.dumps(
+                {
+                    "binance_418_halt": False,
+                    "next_fetch_not_before_utc": None,
+                    "blocked_at_utc": None,
+                    "blocked_until_utc": None,
+                    "manual_recovery_note": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        originals = {
+            "SETTINGS_FILE": main.SETTINGS_FILE,
+            "SECRETS_FILE": main.SECRETS_FILE,
+            "STATE_FILE": main.STATE_FILE,
+            "INSTANCE_LOCK_FILE": main.INSTANCE_LOCK_FILE,
+            "LOG_DIRECTORY": main.LOG_DIRECTORY,
+        }
+        main.SETTINGS_FILE = self.settings_path
+        main.SECRETS_FILE = self.secrets_path
+        main.STATE_FILE = self.state_path
+        main.INSTANCE_LOCK_FILE = self.directory / ".instance.lock"
+        main.LOG_DIRECTORY = self.directory / "logs"
+
+        def restore():
+            for name, value in originals.items():
+                setattr(main, name, value)
+
+        self.addCleanup(restore)
+
+    def tearDown(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def test_a_halt_during_the_run_exits_with_seventy_eight(self):
+        def runner(context):
+            raise main.BinanceHalt("binance_418_halt")
+
+        self.assertEqual(
+            main.main([], runner=runner), main.EXIT_CODE_BINANCE_418_HALT
+        )
+
+    def test_a_halt_during_the_run_stores_the_marker(self):
+        def runner(context):
+            context.store.replace(
+                binance_418_halt=True,
+                blocked_at_utc=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            )
+            raise main.BinanceHalt("binance_418_halt")
+
+        main.main([], runner=runner)
+        stored = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(stored["binance_418_halt"])
+
+    def test_a_halt_during_the_run_leaves_no_lock_behind(self):
+        def runner(context):
+            raise main.BinanceHalt("binance_418_halt")
+
+        main.main([], runner=runner)
+        lock = main.InstanceLock(self.directory / ".instance.lock")
+        lock.acquire()
+        self.addCleanup(lock.release)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,12 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - `main.RunContext` carries the validated settings, secrets, state, and the event logger into the run phase. `main.main(argv, runner=...)` accepts a runner seam so the startup sequence is testable without a Binance connection; TASK-015 replaces the placeholder `run_once`/`run_routine` bodies with the shared pipeline.
 - The instance lock is `main.InstanceLock`. On POSIX it uses `fcntl.flock(LOCK_EX | LOCK_NB)`; on Windows it uses `msvcrt.locking(LK_NBLCK, 1)` on the first byte of the file, so the file position is reset with `os.lseek` before every call.
 - The lock file stores only the owner process number, written beside the locked byte so the locked byte itself is never overwritten.
+- The runtime state is owned by `main.RuntimeStateStore`. `store.replace(**changes)` writes the new document atomically first and keeps it in memory afterwards, so the file and the running program never disagree. `RunContext.state` is a property that reads the store, so it never goes stale.
+- Every Binance request goes through `main.BinanceClient.get()`. The client is the only place that sees the response headers, so it is also the only place that turns HTTP 429 and HTTP 418 into the stored control states.
+- A Binance failure cancels the round. `BinanceClient._round_error` holds the first failure and every later request of that round raises it again, so no request is ever repeated and no request of a cancelled round is sent. `begin_round()` clears it for the next round.
+- The load usage header is matched with `X-MBX-USED-WEIGHT-<digits><letter>`, for example `X-MBX-USED-WEIGHT-1M`. The bare name `X-MBX-USED-WEIGHT` is never read.
+- A stored HTTP 429 wait is evaluated once per process against the synchronized host UTC clock and is then measured with `time.monotonic()`. The monotonic deadline is kept in `BinanceClient._deadline_monotonic`, so a change of the wall clock cannot shorten or extend the wait.
+- `main.MonitorLogger.redactor` is public so a caller can pass the redactor to `sanitize_exception()`. The private name is gone.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -86,4 +92,24 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Gotchas encountered: this environment is headless, so `GenerateConsoleCtrlEvent` and `CTRL_BREAK_EVENT` cannot reach a child process. Console control signals are untestable here; `SIGTERM` delivery was verified end to end in a real subprocess instead.
   - Useful context: the lock is taken before the runner is called, so the "no check is run when the lock is held" rule covers both modes.
   - Useful context: the routine and one-shot modes both end with a placeholder that returns exit code 1. TASK-015 owns the real exit codes for those modes.
+---
+
+## 2026-12-01 - TASK-005
+- Implemented the Binance HTTP client: `main.BinanceClient` with a single `get()` helper, `main.BinanceRequestError`, `main.BinanceRateLimited`, `main.BinanceHalt`, `main.BinanceResponse`, `main.RuntimeStateStore`, the usage-header parser, and the `Retry-After` parser. The client is wired into `main.RunContext` and a halt raised during the run ends the program with exit code 78.
+- The client applies `request_timeout_seconds` as the single requests timeout, never repeats or refetches a request, and records the timing, the status, and the usage header that Binance actually sent. A missing usage header never invalidates valid data.
+- A status other than 2xx, 429, and 418, a timeout, a connection error, and an unreadable body each cancel the round with a sanitized logged reason and no retry.
+- HTTP 429 stops the round. A valid `Retry-After` becomes `next_fetch_not_before_utc` in the state file, measured from the synchronized host UTC clock at the moment the answer was received; an absent or invalid header stores nothing. While a stored wait is active no request is sent, and the stored value returns to null before the first request after the wait elapsed. The wait survives a restart.
+- HTTP 418 stores `binance_418_halt`, `blocked_at_utc`, and, with a valid `Retry-After`, `blocked_until_utc`. The marker stays active after the expected end of the block and is cleared only by the owner.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.BinanceClient` takes `settings`, the `RuntimeStateStore`, the `MonitorLogger`, and the injectable `session`, `monotonic`, `utc_now`, and `sleep` callables. The tests inject a fake session and a fake clock, so no request ever leaves the machine.
+  - Patterns discovered: `main.BinanceClient.get()` raises a typed error for every failure. The round pipeline catches `BinanceRateLimited`, `BinanceHalt`, and `BinanceRequestError` separately, because a rate limit is a wait, a halt is a program stop, and a request failure is a cancelled round.
+  - Patterns discovered: `main.BinanceClient.begin_round()` clears the cancellation of the previous round. The pipeline calls it before the first request of a round, otherwise the second round would immediately fail with the error of the first.
+  - Gotchas encountered: a stored wait must be cleared before the first request after it elapsed, not after the request. The PRD requires the stored value to be null before the next Binance request is sent, so the clearing happens in the clearance step that runs before the request.
+  - Gotchas encountered: a partial sleep must recompute the remaining wait from the monotonic counter, otherwise a sleep that returns early makes the wait loop spin. The loop is bounded by `_MAX_WAIT_SLEEP_ROUNDS` and fails with `binance_wait_not_elapsed` when the clock never advances.
+  - Gotchas encountered: `requests.exceptions.ConnectTimeout` is a subclass of both `Timeout` and `ConnectionError`, and `ReadTimeout` is a subclass of `Timeout`. The `except` clauses are ordered so the more specific timeout case is caught first.
+  - Gotchas encountered: `str.isdigit()` accepts non-ASCII digits, so `Retry-After` is checked with `isascii()` as well. A value of `"12.5"`, `"-5"`, or `"1e3"` is rejected and no delay is invented.
+  - Useful context: the 429 and 418 handling happens inside the client because only the client sees the response headers. The pipeline must not re-implement that logic.
+  - Useful context: the 418 marker written by the client is the same marker that the startup sequence reads, so a restart after a halt stops with exit code 78 before any request, exactly as the startup order requires.
+  - Useful context: the server time endpoint, the exchange information endpoint, and the 24 hour ticker endpoint are still to be fetched by the pipeline. The client already handles the weight usage header for all three.
 ---

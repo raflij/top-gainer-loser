@@ -19,11 +19,13 @@ import signal
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import requests
 
 # ---------------------------------------------------------------------------
 # Fixed program values. These are code constants, not settings.
@@ -519,6 +521,27 @@ def write_state(path: Path, state: RuntimeState) -> None:
             temporary_path.unlink()
 
 
+@dataclass
+class RuntimeStateStore:
+    """Owns the runtime state and stores every change atomically.
+
+    The state is the only control data that has to survive a restart, so the
+    store is the single place that changes it. A change is written to disk
+    first and kept in memory afterwards, so the file and the running program
+    never disagree.
+    """
+
+    path: Path
+    state: RuntimeState
+
+    def replace(self, **changes: Any) -> RuntimeState:
+        """Apply the changes, store the result atomically, and keep it."""
+        updated = replace(self.state, **changes)
+        write_state(self.path, updated)
+        self.state = updated
+        return updated
+
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
@@ -658,11 +681,11 @@ class MonitorLogger:
 
     def __init__(self, logger: logging.Logger, redactor: SecretRedactor) -> None:
         self._logger = logger
-        self._redactor = redactor
+        self.redactor = redactor
 
     def _write(self, level: int, event: str, detail: str = "") -> None:
         message = event if not detail else "%s | %s" % (event, detail)
-        self._logger.log(level, self._redactor.redact(message))
+        self._logger.log(level, self.redactor.redact(message))
 
     def check_started(self, mode: str, reference_time_utc: Optional[str] = None) -> None:
         """Record the start of a monitoring round."""
@@ -734,7 +757,7 @@ class MonitorLogger:
         self._write(
             logging.ERROR,
             "error",
-            "context=%s reason=%s" % (context, sanitize_exception(exception, self._redactor)),
+            "context=%s reason=%s" % (context, sanitize_exception(exception, self.redactor)),
         )
 
     def info(self, event: str, detail: str = "") -> None:
@@ -813,6 +836,325 @@ def configure_logging(
         file_handler=file_handler,
         events=MonitorLogger(logger, redactor),
     )
+
+
+# ---------------------------------------------------------------------------
+# Binance HTTP client
+# ---------------------------------------------------------------------------
+
+BINANCE_BASE_URL = "https://fapi.binance.com"
+
+# The load usage header always names the interval, for example
+# X-MBX-USED-WEIGHT-1M. A header named only X-MBX-USED-WEIGHT is never
+# expected by Binance, so it is never read.
+_USAGE_HEADER_PATTERN = re.compile(r"^X-MBX-USED-WEIGHT-\d+[A-Za-z]$", re.IGNORECASE)
+
+_RETRY_AFTER_HEADER = "Retry-After"
+
+# The number of times a single request waits for an active restriction. The
+# wait is recomputed from the monotonic counter after every sleep, so one
+# sleep is normally enough. The bound only protects against a clock that
+# never advances.
+_MAX_WAIT_SLEEP_ROUNDS = 4
+
+
+class BinanceError(Exception):
+    """Base class of the failures reported by the Binance client."""
+
+
+class BinanceRequestError(BinanceError):
+    """A Binance request failed. The round is cancelled without a retry."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+class BinanceRateLimited(BinanceError):
+    """Binance answered HTTP 429. The round is cancelled and a wait is stored."""
+
+    def __init__(self, reason: str, retry_after: Optional[int] = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after = retry_after
+
+
+class BinanceHalt(BinanceError):
+    """Binance answered HTTP 418. The program stops with the halt exit code."""
+
+
+@dataclass(frozen=True)
+class BinanceResponse:
+    """The result of one successful Binance request."""
+
+    endpoint: str
+    status_code: int
+    payload: Any
+    usage_header: Optional[str]
+    usage_value: Optional[str]
+
+
+def _usage_header(headers: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Return the name and value of the load usage header, when present.
+
+    The header that Binance actually sent is returned, so the recorded name is
+    the real one. A missing header never invalidates otherwise valid data.
+    """
+    try:
+        items = list(headers.items())
+    except AttributeError:
+        return None, None
+    for name, value in items:
+        if _USAGE_HEADER_PATTERN.match(str(name)):
+            return str(name), str(value)
+    return None, None
+
+
+def _parse_retry_after(value: Any) -> Optional[int]:
+    """Return the number of seconds in a valid Retry-After header.
+
+    A missing, malformed, or negative value yields None, so the program
+    invents no delay of its own.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    return int(text)
+
+
+class BinanceClient:
+    """The one controlled way to call Binance.
+
+    Every request goes through :meth:`get`. The request carries the configured
+    timeout as the single requests timeout, which bounds the wait for the
+    connection and for the answer; it is not a guarantee for the total wall
+    clock time of the whole exchange. A request is never repeated and never
+    refetched automatically.
+
+    Two control states are handled here because only the client sees the
+    response headers:
+
+    * HTTP 429 stops the round. A valid ``Retry-After`` is stored as
+      ``next_fetch_not_before_utc`` in the runtime state, so the wait survives
+      a restart. An absent or invalid header stores nothing.
+    * HTTP 418 stores the local halt marker and stops the program.
+
+    The stored deadlines are computed from the synchronized UTC clock of the
+    host. The report timestamps and the hourly schedule use the official
+    Binance server time instead.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: RuntimeStateStore,
+        events: MonitorLogger,
+        session: Any = None,
+        monotonic: Optional[Callable[[], float]] = None,
+        utc_now: Optional[Callable[[], datetime]] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        self._settings = settings
+        self._store = store
+        self._events = events
+        self._session = requests.Session() if session is None else session
+        self._monotonic = time.monotonic if monotonic is None else monotonic
+        self._utc_now = (
+            (lambda: datetime.now(timezone.utc)) if utc_now is None else utc_now
+        )
+        self._sleep = time.sleep if sleep is None else sleep
+        # The monotonic deadline of a wait that is already known, so the stored
+        # UTC deadline is evaluated only once per process.
+        self._deadline_monotonic: Optional[float] = None
+        # The failure that cancelled the current round, so no further request
+        # of that round is sent.
+        self._round_error: Optional[BinanceError] = None
+
+    # -- round control ----------------------------------------------------
+
+    def begin_round(self) -> None:
+        """Clear the cancellation of the previous round."""
+        self._round_error = None
+
+    def _remaining_wait_seconds(self) -> float:
+        """Return the seconds that still have to be waited before a request."""
+        if self._deadline_monotonic is not None:
+            return max(0.0, self._deadline_monotonic - self._monotonic())
+        deadline = self._store.state.next_fetch_not_before_utc
+        if deadline is None:
+            return 0.0
+        remaining = (deadline - self._utc_now()).total_seconds()
+        if remaining <= 0:
+            return 0.0
+        # The stored UTC deadline is evaluated once, against the synchronized
+        # host clock. Every later check uses the monotonic counter.
+        self._deadline_monotonic = self._monotonic() + remaining
+        return remaining
+
+    def _clear_wait(self) -> None:
+        """Drop the stored wait once it has elapsed."""
+        self._deadline_monotonic = None
+        if self._store.state.next_fetch_not_before_utc is not None:
+            self._store.replace(next_fetch_not_before_utc=None)
+
+    def _await_clearance(self) -> None:
+        """Wait out an active restriction before a request is sent.
+
+        The remaining wait is taken from the monotonic counter, so a change of
+        the wall clock of the host cannot shorten or extend it.
+        """
+        for _ in range(_MAX_WAIT_SLEEP_ROUNDS):
+            remaining = self._remaining_wait_seconds()
+            if remaining <= 0:
+                self._clear_wait()
+                return
+            self._events.info(
+                "binance wait active", "remaining_seconds=%.1f" % remaining
+            )
+            self._sleep(remaining)
+        raise BinanceRequestError("binance_wait_not_elapsed")
+
+    # -- requests ---------------------------------------------------------
+
+    def get(
+        self, endpoint: str, params: Optional[Dict[str, Any]] = None
+    ) -> BinanceResponse:
+        """Perform one Binance GET request and return its result.
+
+        Raises BinanceRateLimited on HTTP 429, BinanceHalt on HTTP 418, and
+        BinanceRequestError for every other failure. A failure cancels the
+        round: no further request of that round is sent and no request is
+        repeated.
+        """
+        if self._round_error is not None:
+            raise self._round_error
+
+        self._await_clearance()
+
+        url = BINANCE_BASE_URL + endpoint
+        started = self._monotonic()
+        try:
+            response = self._session.get(
+                url,
+                params=params,
+                timeout=self._settings.request_timeout_seconds,
+            )
+        except requests.exceptions.Timeout as exc:
+            self._events.binance_request(endpoint, "timeout", self._elapsed_ms(started))
+            self._events.error("binance request %s" % endpoint, exc)
+            raise self._cancel(
+                BinanceRequestError(
+                    "binance_timeout", sanitize_exception(exc, self._events.redactor)
+                )
+            ) from exc
+        except requests.exceptions.ConnectionError as exc:
+            self._events.binance_request(
+                endpoint, "connection_error", self._elapsed_ms(started)
+            )
+            self._events.error("binance request %s" % endpoint, exc)
+            raise self._cancel(
+                BinanceRequestError(
+                    "binance_connection_error",
+                    sanitize_exception(exc, self._events.redactor),
+                )
+            ) from exc
+        except requests.exceptions.RequestException as exc:
+            self._events.binance_request(endpoint, "error", self._elapsed_ms(started))
+            self._events.error("binance request %s" % endpoint, exc)
+            raise self._cancel(
+                BinanceRequestError(
+                    "binance_request_failed",
+                    sanitize_exception(exc, self._events.redactor),
+                )
+            ) from exc
+
+        duration_ms = self._elapsed_ms(started)
+        status = response.status_code
+        usage_header, usage_value = _usage_header(response.headers)
+        self._events.binance_request(
+            endpoint, str(status), duration_ms, usage_header, usage_value
+        )
+
+        if status == 429:
+            raise self._handle_rate_limit(endpoint, response)
+        if status == 418:
+            raise self._handle_halt(endpoint, response)
+        if not 200 <= status < 300:
+            error = BinanceRequestError("binance_http_status_%d" % status)
+            self._events.cancellation(error.reason, "endpoint=%s" % endpoint)
+            raise self._cancel(error)
+
+        return BinanceResponse(
+            endpoint=endpoint,
+            status_code=status,
+            payload=self._decode(endpoint, response),
+            usage_header=usage_header,
+            usage_value=usage_value,
+        )
+
+    def _cancel(self, error: BinanceError) -> BinanceError:
+        """Remember the failure that cancels the round and return it."""
+        self._round_error = error
+        return error
+
+    def _elapsed_ms(self, started: float) -> float:
+        return (self._monotonic() - started) * 1000.0
+
+    def _decode(self, endpoint: str, response: Any) -> Any:
+        """Decode the answer body. A body that is not JSON fails the request."""
+        try:
+            return response.json()
+        except ValueError as exc:
+            self._events.error("binance response %s" % endpoint, exc)
+            raise self._cancel(
+                BinanceRequestError("binance_unreadable_response")
+            ) from exc
+
+    # -- control states ---------------------------------------------------
+
+    def _handle_rate_limit(self, endpoint: str, response: Any) -> BinanceRateLimited:
+        """Stop the round after HTTP 429 and store the wait when it is valid.
+
+        A valid Retry-After becomes the stored not-before moment. An absent
+        or invalid header stores nothing, so no delay is invented.
+        """
+        retry_after = _parse_retry_after(response.headers.get(_RETRY_AFTER_HEADER))
+        if retry_after is not None:
+            deadline = self._utc_now() + timedelta(seconds=retry_after)
+            self._store.replace(next_fetch_not_before_utc=deadline)
+            self._deadline_monotonic = self._monotonic() + retry_after
+        error = BinanceRateLimited("binance_rate_limited", retry_after)
+        self._events.cancellation(
+            "binance_rate_limited",
+            "endpoint=%s retry_after=%s" % (endpoint, retry_after),
+        )
+        return self._cancel(error)
+
+    def _handle_halt(self, endpoint: str, response: Any) -> BinanceHalt:
+        """Store the local halt marker after HTTP 418 and stop the program.
+
+        The marker stays active after the expected end of the block. Only the
+        owner clears it, after reviewing the cause.
+        """
+        retry_after = _parse_retry_after(response.headers.get(_RETRY_AFTER_HEADER))
+        received_at = self._utc_now()
+        changes: Dict[str, Any] = {
+            "binance_418_halt": True,
+            "blocked_at_utc": received_at,
+        }
+        if retry_after is not None:
+            changes["blocked_until_utc"] = received_at + timedelta(seconds=retry_after)
+        self._store.replace(**changes)
+        error = BinanceHalt("binance_418_halt")
+        self._events.cancellation(
+            "binance_418_halt",
+            "endpoint=%s blocked_until_utc=%s"
+            % (endpoint, format_utc_timestamp(changes.get("blocked_until_utc"))),
+        )
+        return self._cancel(error)
 
 
 # ---------------------------------------------------------------------------
@@ -1019,8 +1361,14 @@ class RunContext:
     options: RunOptions
     settings: Settings
     secrets: Secrets
-    state: RuntimeState
     events: "MonitorLogger"
+    store: RuntimeStateStore
+    binance: BinanceClient
+
+    @property
+    def state(self) -> RuntimeState:
+        """The current control state. The store is the single owner of it."""
+        return self.store.state
 
 
 # A runner performs the work of one mode. The seam keeps the startup sequence
@@ -1113,6 +1461,8 @@ def start(argv: Optional[Sequence[str]], runner: Optional[Runner], lock: Instanc
         print("logging error: %s" % exc, file=sys.stderr)
         return EXIT_CODE_RUNTIME_FAILURE
 
+    store = RuntimeStateStore(path=STATE_FILE, state=state)
+
     setup.events.info(
         "startup validated",
         "mode=%s excluded_assets=%d log_retention_files=%d"
@@ -1159,13 +1509,24 @@ def start(argv: Optional[Sequence[str]], runner: Optional[Runner], lock: Instanc
         options=options,
         settings=settings,
         secrets=secrets,
-        state=state,
         events=setup.events,
+        store=store,
+        binance=BinanceClient(settings, store, setup.events),
     )
     selected = run_once if options.once else run_routine
     if runner is not None:
         selected = runner
-    return selected(context)
+    try:
+        return selected(context)
+    except BinanceHalt:
+        # The halt marker was already stored by the client. The program stops
+        # with the documented exit code and is never restarted automatically.
+        print(
+            "Binance answered with HTTP 418. The local halt marker was stored "
+            "and no further request was made.",
+            file=sys.stderr,
+        )
+        return EXIT_CODE_BINANCE_418_HALT
 
 
 if __name__ == "__main__":

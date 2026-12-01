@@ -90,7 +90,7 @@
         "Unit tests with mocked responses cover timeout application, usage-header parsing and absence, 403/408/5xx cancellation, 429 with, without, and malformed Retry-After, 429 from the time endpoint, persisted wait across restart, wait clearing, no request during an active wait, 418 persistence, and halt propagation; tests pass."
       ],
       "priority": 5,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-010 and the timeout and no-auto-refetch rules of US-011; supports FR-26 to FR-29."
     },
     {

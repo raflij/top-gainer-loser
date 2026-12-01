@@ -100,6 +100,45 @@ weakest contracts, the minimum number of ranked pairs, the maximum Telegram
 message length, the forward clock tolerance, and the startup resynchronisation
 interval are fixed program constants.
 
+### The Binance request client
+
+Every Binance request goes through one helper. It applies
+`request_timeout_seconds` as the single HTTP timeout, which bounds the wait for
+the connection and for the answer. It is not a guarantee for the total wall
+clock time of the whole exchange, and no request is repeated or refetched
+automatically. A status other than success, HTTP 429, and HTTP 418 — for
+example a 403 from the web application firewall, a 408, or a server error — is
+a request failure: the round is cancelled, the reason is logged in a sanitized
+form, and nothing is fetched again.
+
+Binance reports the current load through a header whose name always carries the
+interval, for example `X-MBX-USED-WEIGHT-1M`. The name and the value of the
+header that Binance actually sent are written to the log when one is present.
+A header named only `X-MBX-USED-WEIGHT` is never expected and never read. A
+missing header never invalidates otherwise valid data.
+
+Two Binance answers stop the program in a controlled way:
+
+* **HTTP 429** cancels the round and no further Binance request of that round
+  is sent. When the answer carries a valid `Retry-After` number of seconds,
+  that number becomes `next_fetch_not_before_utc` in the state file, measured
+  from the synchronized UTC clock of the host at the moment the answer was
+  received. An absent or invalid header stores nothing, so no delay is
+  invented. While a stored wait is active no request is sent at all. The
+  stored deadline is evaluated once per process and the remaining wait is then
+  measured with a monotonic counter, so a change of the host clock cannot
+  shorten or extend it. The wait survives a restart, and once it has elapsed
+  the stored value returns to null before the next request.
+* **HTTP 418** stores the local halt marker together with the moment the
+  answer was received and, when a valid `Retry-After` was present, the
+  estimated end of the block. The program then stops with exit code 78. The
+  marker stays active after that estimated end and is cleared only by the
+  owner, after reviewing the cause.
+
+The stored deadlines are computed from the synchronized UTC clock of the host.
+The report timestamps and the hourly schedule use the official Binance server
+time instead, so the two never depend on each other.
+
 ### The activity log
 
 Every run writes to `logs/market-monitor.log`. The folder is created on first
@@ -192,6 +231,7 @@ records the shutdown.
 
 The program structure, settings validation, the secrets loader, the runtime
 state store, the activity log, the startup sequence, the single-instance lock,
-and the exit codes described here are in place. The monitoring pipeline,
-Telegram delivery, and deployment runbook are delivered by the remaining
-scheduled work items.
+the exit codes, and the Binance request client described here are in place. The
+monitoring pipeline, the server time and scheduling arithmetic, the Telegram
+delivery, and the deployment runbook are delivered by the remaining scheduled
+work items.
