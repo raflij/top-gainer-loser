@@ -194,6 +194,32 @@ places the price is shown with. The price precision field of the answer is never
 used as a substitute for it. A missing, repeated, malformed, zero, or negative
 tick size cancels the round.
 
+### The market summary
+
+Every round reads the whole market with one request to
+`/fapi/v1/ticker/24hr`, sent without a symbol parameter. Binance answers with
+one list of ticker records for every pair of the market, so no contract is
+fetched on its own and no per-symbol request is ever made. The request weight
+of that one request is 40, which is why the round total is 42 weight units.
+
+The answer has to be that list of objects. An answer that is not a list, an
+empty list, and a record that is not an object all cancel the round.
+
+The list is indexed by the `symbol` field. Every contract that was eligible
+under the catalogue of the same round needs exactly one record, so a missing
+expected symbol cancels the round and no partial market is ever ranked. A
+repeated symbol cancels the round as well, even when the repeated record
+belongs to a contract that was not eligible.
+
+Records of contracts that are not eligible under the catalogue of the same
+round are ignored after the duplicate check. Nothing is ever taken from a
+previous round: the answer of the current round is the only source.
+
+The records carry the `symbol`, the `lastPrice`, the `priceChangePercent`,
+the `quoteVolume`, the `openTime`, and the `closeTime` of every eligible
+contract. The values are kept exactly as the exchange sent them, because the
+numeric rules belong to the validity step that follows.
+
 ### The activity log
 
 Every run writes to `logs/market-monitor.log`. The folder is created on first
@@ -287,7 +313,8 @@ records the shutdown.
 The program structure, settings validation, the secrets loader, the runtime
 state store, the activity log, the startup sequence, the single-instance lock,
 the exit codes, the Binance request client, the official server time with the
-hourly schedule, and the contract catalogue with its eligibility filter
-described here are in place. The market summary, the freshness check, the
-ranking, the report, the Telegram delivery, and the deployment runbook are
-delivered by the remaining scheduled work items.
+hourly schedule, the contract catalogue with its eligibility filter, and the
+full market summary in a single request described here are in place. The
+volume filter, the freshness check, the ranking, the report, the Telegram
+delivery, and the deployment runbook are delivered by the remaining scheduled
+work items.

@@ -1563,6 +1563,122 @@ def fetch_eligible_contracts(
 
 
 # ---------------------------------------------------------------------------
+# Market summary
+# ---------------------------------------------------------------------------
+
+TICKER_24H_ENDPOINT = "/fapi/v1/ticker/24hr"
+
+# The documented request weight of every request of a normal round. The total
+# of 42 weight units is a reviewed reference and has to be revalidated against
+# the official documentation when Binance changes its limits.
+REQUEST_WEIGHTS: Dict[str, int] = {
+    SERVER_TIME_ENDPOINT: 1,
+    EXCHANGE_INFO_ENDPOINT: 1,
+    TICKER_24H_ENDPOINT: 40,
+}
+
+ROUND_REQUEST_WEIGHT = sum(REQUEST_WEIGHTS.values())
+
+
+class MarketDataError(BinanceError):
+    """The market summary could not be used.
+
+    The round is cancelled. No partial market is ever ranked: a missing or
+    repeated symbol removes the whole answer, not a single contract.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class MarketSnapshot:
+    """The market summary of one eligible contract of the current round.
+
+    The values are kept exactly as the exchange sent them, because the
+    numeric rules belong to the validity step that follows. A value that
+    turns out to be unusable removes its own contract from the ranking and
+    never the whole round.
+    """
+
+    symbol: str
+    tick_size: Decimal
+    last_price: Any
+    price_change_percent: Any
+    quote_volume: Any
+    open_time: Any
+    close_time: Any
+
+
+def parse_market_snapshot(
+    payload: Any, contracts: Sequence[EligibleContract]
+) -> Tuple[MarketSnapshot, ...]:
+    """Return the market summary of every eligible contract of the round.
+
+    The answer has to be the list of ticker objects that Binance answers with
+    when no symbol is requested. Every eligible contract of the same round
+    needs exactly one record. A repeated symbol, a missing expected symbol,
+    and an answer that is not a list of objects cancel the round.
+    """
+    if not isinstance(payload, list):
+        raise MarketDataError("ticker_invalid_payload")
+    if not payload:
+        raise MarketDataError("ticker_empty_payload")
+
+    records: Dict[str, Dict[str, Any]] = {}
+    for entry in payload:
+        if not isinstance(entry, dict):
+            raise MarketDataError("ticker_invalid_entry")
+        symbol = entry.get("symbol")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise MarketDataError("ticker_invalid_symbol_identity")
+        if symbol != symbol.strip():
+            raise MarketDataError("ticker_invalid_symbol_identity")
+        if symbol in records:
+            raise MarketDataError(
+                "ticker_duplicate_symbol_identity", "symbol=%s" % symbol
+            )
+        records[symbol] = entry
+
+    snapshots: List[MarketSnapshot] = []
+    for contract in contracts:
+        entry = records.get(contract.symbol)
+        if entry is None:
+            raise MarketDataError("ticker_missing_symbol", "symbol=%s" % contract.symbol)
+        snapshots.append(
+            MarketSnapshot(
+                symbol=contract.symbol,
+                tick_size=contract.tick_size,
+                last_price=entry.get("lastPrice"),
+                price_change_percent=entry.get("priceChangePercent"),
+                quote_volume=entry.get("quoteVolume"),
+                open_time=entry.get("openTime"),
+                close_time=entry.get("closeTime"),
+            )
+        )
+    return tuple(snapshots)
+
+
+def fetch_market_snapshot(
+    client: BinanceClient, contracts: Sequence[EligibleContract]
+) -> Tuple[MarketSnapshot, ...]:
+    """Fetch the full 24 hour summary and join it with the catalogue.
+
+    One request without a symbol parameter returns the summary of the whole
+    market, so no contract is fetched on its own. An unusable answer cancels
+    the round, so no later request of that round is sent.
+    """
+    response = client.get(TICKER_24H_ENDPOINT)
+    try:
+        return parse_market_snapshot(response.payload, contracts)
+    except MarketDataError as error:
+        client.cancel_round(error)
+        raise
+
+
+# ---------------------------------------------------------------------------
 # Single-instance lock
 # ---------------------------------------------------------------------------
 
@@ -1786,9 +1902,9 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
     """Perform one monitoring round with the official time of that round.
 
     The official time is already read and validated when this is reached. The
-    contract catalogue is fetched here, so only the monitored contracts of the
-    current round can reach the ranking. A failure cancels the round and
-    nothing is sent.
+    contract catalogue and the full market summary are fetched here, so only
+    the monitored contracts of the current round can reach the ranking. A
+    failure cancels the round and nothing is sent.
     """
     try:
         contracts = fetch_eligible_contracts(
@@ -1804,12 +1920,24 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         return EXIT_CODE_RUNTIME_FAILURE
 
     context.events.eligible_pair_count(len(contracts))
-    # ponytail: the market summary, the ranking, the report, and the delivery
-    # land with the later work items; replace this body with the shared
-    # pipeline call.
+
+    try:
+        snapshots = fetch_market_snapshot(context.binance, contracts)
+    except BinanceHalt:
+        raise
+    except BinanceError as error:
+        context.events.cancellation(
+            "market_summary_unavailable",
+            "reason=%s" % getattr(error, "reason", type(error).__name__),
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    # ponytail: the volume filter, the freshness check, the ranking, the
+    # report, and the delivery land with the later work items.
     context.events.info(
         "round pipeline unavailable",
-        "mode=%s" % ("once" if context.options.once else "routine"),
+        "mode=%s market_rows=%d"
+        % ("once" if context.options.once else "routine", len(snapshots)),
     )
     return EXIT_CODE_RUNTIME_FAILURE
 

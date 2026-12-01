@@ -105,6 +105,18 @@ raises `main.ContractListError` for every unusable answer.
   before raising, exactly like `main.fetch_server_time()` does.
 - `main.EligibleContract` carries `symbol`, `base_asset`, and `tick_size`. The
   display scale of the price is `max(0, -exponent)` of the normalized tick size.
+- The market summary is read once per round from `/fapi/v1/ticker/24hr` with
+  no symbol parameter. `main.parse_market_snapshot(payload, contracts)` is the
+  pure join and `main.fetch_market_snapshot(client, contracts)` adds the
+  request. The join is strict: every contract eligible under the same-round
+  catalogue needs exactly one record, and a duplicated symbol cancels the round
+  even when it belongs to a contract that was not eligible.
+- `main.MarketSnapshot` keeps the exchange values unchanged as they arrived.
+  The numeric rules of the volume filter belong to the next work item, so no
+  parsing happens while the summary is joined.
+- `main.REQUEST_WEIGHTS` records the documented weight of every request of a
+  round and `main.ROUND_REQUEST_WEIGHT` is their sum. The reviewed reference
+  total is 42 weight units.
 
 ## Startup order
 

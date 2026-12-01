@@ -144,7 +144,7 @@
         "Unit tests assert the no-symbol request, array response shape, complete symbol join, missing-symbol and duplicate-symbol cancellation, same-round data isolation, and the 1 + 1 + 40 weight calculation; tests pass."
       ],
       "priority": 8,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-003."
     },
     {

@@ -2701,6 +2701,28 @@ def exchange_info_symbol(
     return entry
 
 
+def ticker_entry(
+    symbol="BTCUSDT",
+    last_price="64000.12",
+    price_change_percent="2.345",
+    quote_volume="123456789.12",
+    open_time=1796115600000,
+    close_time=1796119200000,
+    **overrides,
+):
+    """Build one ticker record of a market summary answer."""
+    entry = {
+        "symbol": symbol,
+        "lastPrice": last_price,
+        "priceChangePercent": price_change_percent,
+        "quoteVolume": quote_volume,
+        "openTime": open_time,
+        "closeTime": close_time,
+    }
+    entry.update(overrides)
+    return entry
+
+
 class ContractCatalogueTests(unittest.TestCase):
     """The contract catalogue is fetched once and filtered strictly."""
 
@@ -2973,6 +2995,7 @@ class ContractCatalogueTests(unittest.TestCase):
             [
                 FakeResponse(payload={"serverTime": 1796119200000}),
                 FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload=[ticker_entry()]),
             ]
         )
         context = self.context(session)
@@ -2982,6 +3005,7 @@ class ContractCatalogueTests(unittest.TestCase):
             [
                 "https://fapi.binance.com/fapi/v1/time",
                 "https://fapi.binance.com/fapi/v1/exchangeInfo",
+                "https://fapi.binance.com/fapi/v1/ticker/24hr",
             ],
         )
 
@@ -2997,6 +3021,252 @@ class ContractCatalogueTests(unittest.TestCase):
             main.run_round(context, main.BinanceTime(1796119200000, 1000.0)),
             main.EXIT_CODE_RUNTIME_FAILURE,
         )
+
+
+class MarketSummaryTests(unittest.TestCase):
+    """The whole market summary is fetched once and joined with the catalogue."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.state_path = self.directory / "state.json"
+        self.store = main.RuntimeStateStore(
+            path=self.state_path, state=main.RuntimeState()
+        )
+        main.write_state(self.state_path, self.store.state)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def client(self, session):
+        return main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=lambda: 1000.0,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+
+    def contracts(self, *symbols):
+        return tuple(
+            main.EligibleContract(
+                symbol=symbol,
+                base_asset=symbol[:-4],
+                tick_size=main.Decimal("0.00100000"),
+            )
+            for symbol in symbols
+        )
+
+    def context(self, session):
+        return main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=self.client(session),
+        )
+
+    # -- the request ------------------------------------------------------
+
+    def test_the_summary_is_fetched_once_from_the_ticker_endpoint(self):
+        session = FakeSession([FakeResponse(payload=[ticker_entry()])])
+        main.fetch_market_snapshot(self.client(session), self.contracts("BTCUSDT"))
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(
+            session.calls[0]["url"], "https://fapi.binance.com/fapi/v1/ticker/24hr"
+        )
+
+    def test_no_symbol_parameter_is_sent(self):
+        session = FakeSession([FakeResponse(payload=[ticker_entry()])])
+        main.fetch_market_snapshot(self.client(session), self.contracts("BTCUSDT"))
+        self.assertIsNone(session.calls[0]["params"])
+
+    def test_an_unusable_answer_cancels_the_round(self):
+        session = FakeSession([FakeResponse(payload=[])])
+        client = self.client(session)
+        with self.assertRaises(main.MarketDataError):
+            main.fetch_market_snapshot(client, self.contracts("BTCUSDT"))
+        with self.assertRaises(main.MarketDataError):
+            client.get("/fapi/v1/ticker/24hr")
+        self.assertEqual(len(session.calls), 1)
+
+    def test_an_unreadable_answer_cancels_the_round(self):
+        session = FakeSession([FakeResponse(body="not json")])
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError):
+            main.fetch_market_snapshot(client, self.contracts("BTCUSDT"))
+        self.assertEqual(len(session.calls), 1)
+
+    # -- the shape of the answer ------------------------------------------
+
+    def test_an_answer_that_is_not_a_list_cancels_the_round(self):
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot({"symbol": "BTCUSDT"}, self.contracts("BTCUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_invalid_payload")
+
+    def test_an_empty_answer_cancels_the_round(self):
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot([], self.contracts("BTCUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_empty_payload")
+
+    def test_a_record_that_is_not_an_object_cancels_the_round(self):
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot(["BTCUSDT"], self.contracts("BTCUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_invalid_entry")
+
+    def test_a_record_without_a_symbol_cancels_the_round(self):
+        entry = ticker_entry()
+        entry.pop("symbol")
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot([entry], self.contracts("BTCUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_invalid_symbol_identity")
+
+    def test_a_record_with_an_empty_symbol_cancels_the_round(self):
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot(
+                [ticker_entry(symbol="")], self.contracts("BTCUSDT")
+            )
+        self.assertEqual(caught.exception.reason, "ticker_invalid_symbol_identity")
+
+    # -- the join ---------------------------------------------------------
+
+    def test_a_duplicated_symbol_cancels_the_round(self):
+        payload = [ticker_entry(), ticker_entry()]
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot(payload, self.contracts("BTCUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_duplicate_symbol_identity")
+
+    def test_a_duplicated_symbol_of_an_ineligible_contract_cancels_the_round(self):
+        payload = [ticker_entry(symbol="ETHUSDT"), ticker_entry(symbol="ETHUSDT")]
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot(payload, self.contracts("BTCUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_duplicate_symbol_identity")
+
+    def test_a_missing_expected_symbol_cancels_the_round(self):
+        payload = [ticker_entry(symbol="BTCUSDT")]
+        with self.assertRaises(main.MarketDataError) as caught:
+            main.parse_market_snapshot(payload, self.contracts("BTCUSDT", "ETHUSDT"))
+        self.assertEqual(caught.exception.reason, "ticker_missing_symbol")
+
+    def test_every_eligible_symbol_is_joined(self):
+        payload = [
+            ticker_entry(symbol="BTCUSDT"),
+            ticker_entry(symbol="ETHUSDT"),
+        ]
+        snapshots = main.parse_market_snapshot(payload, self.contracts("BTCUSDT", "ETHUSDT"))
+        self.assertEqual([item.symbol for item in snapshots], ["BTCUSDT", "ETHUSDT"])
+
+    def test_a_record_of_an_ineligible_symbol_is_ignored(self):
+        payload = [
+            ticker_entry(symbol="BTCUSDT"),
+            ticker_entry(symbol="ETHUSDT"),
+            ticker_entry(symbol="SOLUSDT"),
+        ]
+        snapshots = main.parse_market_snapshot(payload, self.contracts("BTCUSDT"))
+        self.assertEqual([item.symbol for item in snapshots], ["BTCUSDT"])
+
+    def test_the_values_are_taken_from_the_answer_unchanged(self):
+        payload = [
+            ticker_entry(
+                last_price="64000.12",
+                price_change_percent="2.345",
+                quote_volume="123456789.12",
+                open_time=1796115600000,
+                close_time=1796119200000,
+            )
+        ]
+        snapshot = main.parse_market_snapshot(payload, self.contracts("BTCUSDT"))[0]
+        self.assertEqual(snapshot.last_price, "64000.12")
+        self.assertEqual(snapshot.price_change_percent, "2.345")
+        self.assertEqual(snapshot.quote_volume, "123456789.12")
+        self.assertEqual(snapshot.open_time, 1796115600000)
+        self.assertEqual(snapshot.close_time, 1796119200000)
+        self.assertEqual(snapshot.tick_size, main.Decimal("0.00100000"))
+
+    def test_the_data_of_the_round_is_not_taken_from_a_previous_answer(self):
+        first = main.parse_market_snapshot(
+            [ticker_entry(quote_volume="111")], self.contracts("BTCUSDT")
+        )
+        second = main.parse_market_snapshot(
+            [ticker_entry(quote_volume="222")], self.contracts("BTCUSDT")
+        )
+        self.assertEqual(first[0].quote_volume, "111")
+        self.assertEqual(second[0].quote_volume, "222")
+
+    # -- the request weight -----------------------------------------------
+
+    def test_the_documented_request_weights_are_recorded(self):
+        self.assertEqual(main.REQUEST_WEIGHTS[main.SERVER_TIME_ENDPOINT], 1)
+        self.assertEqual(main.REQUEST_WEIGHTS[main.EXCHANGE_INFO_ENDPOINT], 1)
+        self.assertEqual(main.REQUEST_WEIGHTS[main.TICKER_24H_ENDPOINT], 40)
+        self.assertEqual(main.ROUND_REQUEST_WEIGHT, 42)
+
+    # -- the round --------------------------------------------------------
+
+    def test_a_normal_round_uses_exactly_three_requests(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"serverTime": 1796119200000}),
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload=[ticker_entry()]),
+            ]
+        )
+        context = self.context(session)
+        main.run_once(context)
+        self.assertEqual(len(session.calls), 3)
+
+    def test_the_round_cancels_when_the_summary_is_unusable(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload={"symbol": "BTCUSDT"}),
+            ]
+        )
+        context = self.context(session)
+        self.assertEqual(
+            main.run_round(context, main.BinanceTime(1796119200000, 1000.0)),
+            main.EXIT_CODE_RUNTIME_FAILURE,
+        )
+        self.assertEqual(len(session.calls), 2)
+
+    def test_no_later_request_of_a_cancelled_round_is_sent(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload=[ticker_entry(symbol="ETHUSDT")]),
+            ]
+        )
+        context = self.context(session)
+        main.run_round(context, main.BinanceTime(1796119200000, 1000.0))
+        self.assertEqual(len(session.calls), 2)
 
 
 if __name__ == "__main__":

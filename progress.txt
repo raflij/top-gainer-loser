@@ -38,6 +38,10 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - The `symbol` of a contract is the identity for the join with the market data of the same round. An empty, padded, or duplicated symbol cancels the round.
 - The tick size comes from the single `PRICE_FILTER` of the contract and is parsed with `Decimal` from an integer or a string only. The `pricePrecision` field of the answer is never read as a substitute for it.
 - A structural failure of the catalogue calls `client.cancel_round(error)` before raising, exactly like `main.fetch_server_time()` does, so no later request of the round is sent.
+- The market summary is read once per round from `/fapi/v1/ticker/24hr` with no symbol parameter. `main.parse_market_snapshot()` is the pure join and `main.fetch_market_snapshot()` adds the request and the round cancellation, the same split as the contract catalogue.
+- The join with the market data is strict: every contract eligible under the same-round catalogue needs exactly one record, and a duplicated symbol cancels the round even when the repeated record belongs to a contract that was not eligible.
+- `main.MarketSnapshot` keeps the exchange values exactly as they arrived. The numeric rules belong to the validity step, so no parsing happens while the summary is joined.
+- `main.REQUEST_WEIGHTS` records the documented weight of every request of a round and `main.ROUND_REQUEST_WEIGHT` is their sum. The reviewed reference total is 42 weight units and has to be revalidated when Binance changes its limits.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -159,4 +163,19 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Gotchas encountered: `Decimal(float)` is accepted by the standard library, so a tick size that arrives as a JSON float has to be rejected before the conversion, exactly like `min_quote_volume_usdt` in the settings.
   - Useful context: `main.run_round()` returns `EXIT_CODE_RUNTIME_FAILURE` for a cancelled round. TASK-015 owns the exit codes of the two modes and replaces the placeholder body of the round.
   - Useful context: the round now issues the official time and the catalogue. The 24 hour ticker is the third and last counted request of the round and is delivered by TASK-008.
+---
+
+## 2026-12-01 - TASK-008
+- Implemented the full-market 24h snapshot: `main.TICKER_24H_ENDPOINT`, `main.REQUEST_WEIGHTS`, `main.ROUND_REQUEST_WEIGHT`, `main.MarketDataError`, `main.MarketSnapshot`, `main.parse_market_snapshot()`, and `main.fetch_market_snapshot()`. The summary is fetched once per round from `/fapi/v1/ticker/24hr` with no symbol parameter.
+- The answer must be a non-empty list of ticker objects. A repeated symbol, a missing expected symbol, an unusable record, and an answer that is not a list all cancel the round, so no partial market is ever ranked.
+- Records of contracts that are not eligible under the same-round catalogue are ignored after the duplicate check, and nothing is ever taken from a previous round.
+- `run_round()` now issues the catalogue and the summary and cancels the round with a logged reason when either answer is unusable. The volume filter, the freshness check, the ranking, the report, and the delivery land with the later work items.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `CLAUDE.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: the filter and the join follow the same split as the catalogue. `parse_*` is a pure function over the answer and can be covered without a client; `fetch_*` adds the request and calls `client.cancel_round(error)` before re-raising.
+  - Gotchas encountered: the duplicate check runs over every record of the answer, not only over the eligible ones. A repeated record of an ineligible contract still cancels the round, because the identity of the answer has to be unique as a whole.
+  - Gotchas encountered: the ticker values are kept as the exchange sent them, as strings and integers. The Decimal parsing belongs to the validity step, so a value that turns out to be unusable removes its own contract from the ranking and never the whole round.
+  - Gotchas encountered: a test that calls `main.run_round()` directly must supply the catalogue and the summary answers itself, because `run_round()` reads only the official time from its argument. A test that calls `main.run_once()` gets the time answer as well.
+  - Useful context: `main.MarketSnapshot` carries the `tick_size` of its contract, so the display scale of the price is available without a second lookup of the catalogue.
+  - Useful context: the request weights are recorded in one place. The live smoke test has to confirm the observed usage header against the reviewed total of 42 weight units.
 ---
