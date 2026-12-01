@@ -670,6 +670,97 @@ class RepositoryFileTests(unittest.TestCase):
         self.assertEqual(state_example["manual_recovery_note"], "")
 
 
+class DeploymentDefinitionTests(unittest.TestCase):
+    """The Windows task and the Ubuntu service definitions match the PRD."""
+
+    def setUp(self):
+        self.service_text = (
+            PROJECT_ROOT / "deploy" / "binance-market-monitor.service"
+        ).read_text(encoding="utf-8")
+        self.task_bytes = (PROJECT_ROOT / "deploy" / "binance-market-monitor-task.xml").read_bytes()
+
+    def service_directive(self, name):
+        matches = [
+            line for line in self.service_text.splitlines() if line.strip().startswith(name + "=")
+        ]
+        self.assertTrue(matches, name)
+        return matches[0].strip().split("=", 1)[1]
+
+    def service_has(self, section, directive, value):
+        """Assert a directive sits in the named section with the expected value."""
+        lines = self.service_text.splitlines()
+        index = next(
+            i for i, line in enumerate(lines) if line.strip().split("=")[0].strip() == section
+        )
+        end = len(lines)
+        for later in lines[index + 1:]:
+            if later.strip().startswith("["):
+                end = index + 1 + lines[index + 1 :].index(later)
+                break
+        for line in lines[index + 1 : end]:
+            if line.strip().startswith(directive + "="):
+                self.assertEqual(line.strip().split("=", 1)[1], value, directive)
+                return
+        self.fail(f"{directive}={value} not found in [{section}]")
+
+    def parse_task(self):
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(self.task_bytes.decode("utf-16"))
+        ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+
+        def find(name):
+            return root.find(".//" + ns + name)
+
+        return root, ns, find
+
+    def test_task_is_utf16_with_declaration(self):
+        text = self.task_bytes.decode("utf-16")
+        self.assertIn('encoding="UTF-16"', text[:80])
+        self.assertIn("UTF-16", text)
+
+    def test_task_carries_boot_trigger_and_no_recurring_trigger(self):
+        _, ns, find = self.parse_task()
+        self.assertIsNotNone(find("BootTrigger"))
+        self.assertIsNone(find("CalendarTrigger"))
+        self.assertIsNone(find("TimeTrigger"))
+        self.assertIsNone(find("DailyTrigger"))
+        self.assertIsNone(find("WeeklyTrigger"))
+
+    def test_task_has_ignore_new_and_unlimited_runtime(self):
+        _, ns, find = self.parse_task()
+        self.assertEqual(find("MultipleInstancesPolicy").text, "IgnoreNew")
+        self.assertEqual(find("ExecutionTimeLimit").text, "PT0S")
+
+    def test_task_keeps_batteries_running(self):
+        _, ns, find = self.parse_task()
+        self.assertEqual(find("DisallowStartIfOnBatteries").text, "false")
+        self.assertEqual(find("StopIfGoingOnBatteries").text, "false")
+
+    def test_task_has_no_restart_on_failure(self):
+        _, ns, find = self.parse_task()
+        self.assertIsNone(find("RestartOnFailure"))
+
+    def test_service_restart_policy(self):
+        self.service_has("[Service]", "Restart", "on-failure")
+        self.service_has("[Service]", "RestartSec", "300")
+        self.service_has("[Service]", "RestartPreventExitStatus", "2 78")
+
+    def test_service_start_limits_are_in_unit(self):
+        self.service_has("[Unit]", "StartLimitIntervalSec", "1800")
+        self.service_has("[Unit]", "StartLimitBurst", "3")
+
+    def test_service_identity_and_working_directory(self):
+        self.service_has("[Service]", "User", "binance-monitor")
+        self.service_has("[Service]", "Group", "binance-monitor")
+        self.service_has("[Service]", "WorkingDirectory", "/opt/binance-market-monitor")
+        self.assertTrue(self.service_directive("ExecStart").startswith("/"))
+
+    def test_service_wants_multi_user(self):
+        self.service_has("[Install]", "WantedBy", "multi-user.target")
+        self.service_has("[Service]", "Type", "simple")
+
+
 class LoggingTests(unittest.TestCase):
     """The log folder keeps UTC lines, a bounded file count, and no secrets."""
 

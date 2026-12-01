@@ -286,7 +286,7 @@
         "Unit tests parse the systemd file to verify directive placement and the Windows XML with xml.etree to verify IgnoreNew, PT0S, the battery settings, the BootTrigger, and the absence of RestartOnFailure and recurring triggers; tests pass."
       ],
       "priority": 16,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD sections 8, 9, 10 and US-014, US-016; supports FR-34, FR-36. Platform tests on real Windows and Ubuntu hosts are manual release gates."
     }
   ]

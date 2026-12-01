@@ -439,6 +439,123 @@ ends the program cleanly: the lock is given up and the exit code is 0. The
 signal that asks for this is handled by the program itself, so the log
 records the shutdown.
 
+## Deployment and operations
+
+The program is read-only, stores no database, and needs only one folder on a
+running machine plus the two deployment definitions in `deploy/`. The operating
+system runs the program when the computer is up; the program owns the hourly
+schedule. No second scheduler (a cron entry, an hourly Task Scheduler trigger,
+or a second boot task) is created, and `--once` is never run while the routine
+service is active, because both share the same single-instance lock.
+
+### Installing on Ubuntu
+
+1. Install Python 3.10 or newer and create a virtual environment:
+   `python3 -m venv .venv`, then `pip install -r requirements.txt`.
+2. Create the service account, for example
+   `sudo useradd --system --no-create-home binance-monitor`.
+3. Copy the program into a fixed folder and populate `settings.json`, including
+   the owner-reviewed `excluded_assets`.
+4. Copy `secrets.example.json` to `secrets.json` and fill in the real Telegram
+   keys. Copy `state.example.json` to `state.json`.
+5. Restrict the secrets file with `sudo chmod 600 secrets.json`.
+6. Give the service account read and write access to the whole project folder,
+   because the state file is replaced atomically in place and the lock file and
+   the log folder are created there too:
+   `sudo chown -R binance-monitor:binance-monitor /opt/binance-market-monitor`.
+7. Run `python main.py --once` as the service account to test one round.
+8. Copy `deploy/binance-market-monitor.service` to
+   `/etc/systemd/system/`, then activate it:
+
+   ```
+   sudo systemctl daemon-reload
+   sudo systemctl enable binance-market-monitor
+   sudo systemctl start binance-market-monitor
+   ```
+
+   `network-online.target` only orders the start; it does not prove that
+   Binance or Telegram are reachable, so the program's own startup read is
+   still required. The service restarts after an ordinary failure with a five
+   minute pause, but exit code 78 (a 418 halt) and exit code 2 (invalid
+   configuration) never restart. At most three starts are allowed in a rolling
+   thirty minute window.
+
+### Installing on Windows
+
+1. Install Python 3.10 or newer, create a virtual environment, and install the
+   pinned dependency from `requirements.txt`.
+2. Copy the program into a fixed folder and populate `settings.json`, including
+   the owner-reviewed `excluded_assets`.
+3. Copy `secrets.example.json` to `secrets.json` and fill in the real Telegram
+   keys. Copy `state.example.json` to `state.json`.
+4. Give the runner account read and write access to the project folder and
+   restrict `secrets.json` with `icacls`, granting read to the runner account
+   and full control to Administrators only.
+5. Run `python main.py --once` to test one round.
+6. Register the single task from `deploy/binance-market-monitor-task.xml` after
+   replacing the paths and the account, for example
+   `schtasks /Create /TN "BinanceMarketMonitor" /XML deploy\binance-market-monitor-task.xml /RU AKUN_PENJALAN /RP`.
+7. Do not add an hourly trigger and do not enable automatic restart on failure.
+   The task uses `BootTrigger` only: it starts the program when the computer
+   boots, and `IgnoreNew` keeps a second instance of the same task from
+   running. The program itself runs the hourly schedule and the single-instance
+   lock still stops two processes from different paths.
+
+### Secrets and permissions
+
+The Telegram token and the delivery destination live only in `secrets.json`,
+which is never committed or distributed. On Ubuntu it is restricted with
+`chmod 600`; on Windows it is restricted with `icacls` so the runner account
+can read it and only Administrators can change it. The secrets file is the
+only place that holds them; no other file in the distributed set does.
+
+The service account must be able to write the project folder, not only the
+state file, because the state file is replaced through a temporary file in the
+same folder and the lock file and the log folder are created there too.
+
+### Recovering from an HTTP 418
+
+When Binance answers with HTTP 418 the program stops with exit code 78 and
+leaves the halt marker in `state.json`. The marker stays active even after the
+estimated end of the block, and no restart policy clears or bypasses it. To
+recover, first read `blocked_until_utc` when it is present to learn when the
+block was expected to end, inspect the cause of the restriction, then clear
+`binance_418_halt`, set `manual_recovery_note` to record the recovery action,
+and only then start the service. Restarting before the cause is reviewed is the
+one failure mode the whole design is built to prevent.
+
+### Rotating the Telegram token
+
+Replace the token in `secrets.json`, keep the delivery destination, and restart
+the service. A token that is no longer valid is a permanent rejection, so the
+delivery is not retried and the round is recorded as failed. The new token
+takes effect on the next start.
+
+### The synchronized clock
+
+The persisted rate-limit deadline in `state.json` is measured from the
+synchronized UTC clock of the host at the moment an answer arrived. The report
+timestamps and the hourly schedule use the official Binance server time
+instead. Keep the host clock synchronized: an out-of-sync clock changes when
+a stored wait ends, even though it cannot move a report.
+
+### Release checklist
+
+These gates are the owner's responsibility before a release. The deployment
+task does not mark them as passed; they are run manually on a real Windows and
+Ubuntu host with a live Binance and Telegram connection.
+
+* The program runs on both a Windows host and an Ubuntu host.
+* After a reboot the program returns to the next UTC hour boundary.
+* A systemd stop with exit code 78 is not restarted.
+* A change of the host time zone leaves the report time in UTC.
+* A live `--once` run delivers a real Telegram report.
+* A live run records the smallest, the largest, and the median difference
+  between the ticker `closeTime` and the round `serverTime`, and confirms that
+  the one second future tolerance is enough for the observed behaviour.
+* The Windows task keeps running past 72 hours and the systemd service is not
+  stopped after several cancelled rounds.
+
 ## Project status
 
 The program structure, settings validation, the secrets loader, the runtime
@@ -455,4 +572,5 @@ in place. The two run modes share the same pipeline: the one-shot mode exits 0
 only when delivery is confirmed and 1 otherwise, and the routine loop
 continues after a cancelled round, waits out an active persisted 429 wait, and
 resumes at the first UTC hour boundary not earlier than the deadline. The
-deployment runbook is delivered by the remaining scheduled work items.
+deployment definitions in `deploy/` and the operator runbook above complete the
+program; the live platform smoke tests remain manual owner gates.
