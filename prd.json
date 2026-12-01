@@ -1,34 +1,35 @@
 {
   "project": "Binance Futures Market Monitor",
   "branchName": "ralph/binance-futures-market-monitor",
-  "description": "Text-based Python program for Windows/Ubuntu that monitors Binance USDⓈ-M USDT-margined perpetual contracts. Each normal monitoring round uses three Binance REST requests: server time (weight 1), exchange information (weight 1), and the all-symbol 24h ticker (weight 40), for a reviewed reference total of 42 request-weight units. It ranks the top-5 and bottom-5 24h percentage movers and sends one text report to Telegram for each successful hourly UTC round. Read-only: public market-data endpoints only; no trading, no Binance account API keys, and no database.",
+  "description": "Text-based Python program for Windows/Ubuntu that monitors Binance USDⓈ-M USDT-margined perpetual contracts. Each normal monitoring round uses three Binance REST requests: server time (weight 1), exchange information (weight 1), and the all-symbol 24h ticker (weight 40), for a reviewed reference total of 42 request-weight units. It validates the 24h ticker closeTime against the same-round Binance serverTime as a snapshot-window check, ranks the top-5 and bottom-5 24h percentage movers, and sends one plain-text Telegram report for each successful hourly UTC round. Read-only: public market-data endpoints only; no trading, no Binance account API keys, and no database.",
   "userStories": [
     {
-      "id": "US-001",
+      "id": "TASK-001",
       "title": "Scaffold project files, config loading, and secrets guard",
       "description": "As an operator, I want the program files, config, and secrets setup in place so monitoring can start safely.",
       "acceptanceCriteria": [
-        "Create main.py, settings.json, secrets.example.json, state.example.json, requirements.txt, .gitignore, and tests/; runtime secrets.json and state.json are created from the example files and are not committed.",
-        "requirements.txt pins requests to one exact version and contains no second third-party HTTP client or Binance SDK; use Python standard-library facilities where practical.",
-        ".gitignore excludes the runtime files /secrets.json and /state.json and the /logs/ directory, but does not exclude secrets.example.json or state.example.json.",
+        "Create main.py, settings.json, secrets.example.json, state.example.json, requirements.txt, .gitignore, and tests/; local runtime secrets.json, state.json, logs/, and .instance.lock are created/used locally and are not committed or included in the distributable source archive.",
+        "requirements.txt pins the single third-party HTTP client to requests==2.34.2 and contains no second HTTP client or Binance SDK; use Python standard-library facilities for all other needs.",
+        ".gitignore excludes /secrets.json, /state.json, /logs/, and /.instance.lock, but does not exclude secrets.example.json or state.example.json.",
         "settings.json contains the required settings with initial values: check_interval_minutes=60, time_reference=utc, min_quote_volume_usdt=20000000, request_timeout_seconds=15, max_retries=3, retry_delays_seconds=[5,10,20], max_data_age_minutes=5, log_retention_files=7, excluded_assets=[].",
         "The application refuses to start routine monitoring while excluded_assets is empty; the operator must populate and review the list before production. The application validates that it is non-empty, contains unique non-empty uppercase asset codes, and does not claim to verify the human review itself.",
         "secrets.example.json contains telegram_bot_token and telegram_chat_id with explicit replacement placeholders; the operator copies it to the ignored runtime file secrets.json.",
         "The secrets loader rejects missing, non-string, whitespace-only, or unchanged placeholder values for telegram_bot_token and telegram_chat_id; a placeholder must not pass merely because it is non-empty.",
-        "state.example.json contains only the initial control fields: binance_418_halt=false, next_fetch_not_before_utc=null, blocked_at_utc=null, and manual_recovery_note=\"\"; it contains no market data. The operator copies it once to the ignored runtime file state.json.",
+        "state.example.json contains only the initial control fields: binance_418_halt=false, next_fetch_not_before_utc=null, blocked_at_utc=null, blocked_until_utc=null, and manual_recovery_note=\"\"; it contains no market data. The operator copies it once to the ignored runtime file state.json.",
         "A missing, unreadable, malformed, or structurally invalid runtime state.json causes a fail-closed startup error before any Binance request; the program does not silently recreate state and discard a possible 418 marker.",
         "Loading settings validates the JSON object, all required keys, expected types, and value ranges; time_reference must be utc and check_interval_minutes must be 60 because routine scheduling is fixed to hourly UTC. Invalid or incomplete settings exit before monitoring.",
-        "max_retries is an integer from 0 through 3 and retry_delays_seconds provides at least that many positive delays; request_timeout_seconds and max_data_age_minutes are positive values; min_quote_volume_usdt is a positive decimal-compatible value; log_retention_files is a positive integer.",
+        "max_retries is an integer from 0 through 3 and retry_delays_seconds provides at least that many positive integer delays; request_timeout_seconds and max_data_age_minutes are positive; min_quote_volume_usdt is a positive decimal-compatible value; log_retention_files is an integer from 1 through 7.",
         "Runtime state updates are written safely so an interrupted write cannot leave a partially written JSON file; the previous valid state is not overwritten by an invalid state.",
         "All file paths are resolved relative to Path(__file__).resolve().parent so the same main.py works from Windows and Ubuntu regardless of the current working directory.",
-        "Unit tests cover settings validation, the empty excluded-assets production gate, secret placeholder rejection, missing or malformed state handling, and path resolution; tests pass."
+        "Unit tests cover settings validation including the 1..7 log-retention bound, the empty excluded-assets production gate, secret placeholder rejection, missing or malformed state handling, atomic state writes, path resolution, and single-instance lock behavior; tests pass.",
+        "The runtime instance lock is acquired non-blockingly using standard-library OS locking; it is held for the life of the process, released automatically when the process exits, and prevents overlap between --once and routine invocations."
       ],
       "priority": 1,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD setup/configuration and secret/state handling; supports PRD US-016 and Project Structure/Configuration Reference."
     },
     {
-      "id": "US-002",
+      "id": "TASK-002",
       "title": "Binance time fetch with UTC reference and monotonic scheduling",
       "description": "As an operator, I want the program to use official Binance time as the UTC reference so report timing is not affected by the computer's timezone.",
       "acceptanceCriteria": [
@@ -39,16 +40,17 @@
         "All report timestamps and application log timestamps use explicit UTC; conversion is timezone-aware and does not depend on the computer locale or configured local timezone.",
         "If the server-time request fails or serverTime is missing, malformed, non-positive, or not an integer timestamp, the round is cancelled before exchangeInfo or ticker data is fetched; there is no fallback to local wall-clock time.",
         "Routine scheduling targets the next UTC hour boundary strictly after the retrieved serverTime; the schedule is not based on a configurable local-time interval.",
-        "The wait is anchored to time.monotonic() after the server-time response; subsequent wall-clock or timezone changes do not change an already calculated in-process wait.",
+        "The wait is anchored to time.monotonic() immediately after the server-time response; subsequent wall-clock or timezone changes do not change an already calculated in-process wait.",
         "After waking, the program obtains fresh Binance server time before fetching market data; it executes at most one round and never replays multiple missed hourly rounds.",
-        "Unit tests mock the server-time response and cover valid milliseconds, invalid payloads, cancellation on failure, timezone independence, monotonic wait behavior, startup synchronization, and one-shot immediate execution; tests pass."
+        "Unit tests mock the server-time response and cover valid milliseconds, invalid payloads, cancellation on failure, timezone independence, monotonic wait behavior, startup synchronization, and one-shot immediate execution; tests pass.",
+        "For a routine round, derive the next deadline from that round serverTime and the monotonic start reference; subtract round execution time before sleeping so a slow round does not shift the hourly schedule. If the deadline has passed, skip missed boundaries and select the next future boundary."
       ],
       "priority": 2,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-001 (Binance time reference) and the UTC timing rules used by US-012/US-014."
     },
     {
-      "id": "US-003",
+      "id": "TASK-003",
       "title": "Contract list fetch and perpetual/USDT filtering",
       "description": "As an operator, I want the program to fetch the current contract list each check so only eligible contracts can reach the ranking.",
       "acceptanceCriteria": [
@@ -57,7 +59,7 @@
         "Remove eligible symbols whose baseAsset is present in excluded_assets; compare normalized uppercase asset codes.",
         "The excluded_assets list must be non-empty and contain unique, non-empty uppercase strings before routine monitoring starts; owner review remains a production release responsibility and is not inferred by the application.",
         "Use each exchangeInfo symbol field as the unique identity for joining market data; an empty or duplicated symbol identity in the exchange information cancels the round.",
-        "For every eligible symbol, locate exactly one PRICE_FILTER entry and read its tickSize as a finite positive Decimal for later report formatting.",
+        "For every eligible symbol, locate exactly one PRICE_FILTER entry and read tickSize as a finite, positive Decimal; use it for display scale and never substitute pricePrecision.",
         "A missing, duplicated, malformed, zero, or negative PRICE_FILTER tickSize for an eligible symbol cancels the round rather than silently falling back to pricePrecision.",
         "An empty, malformed, incomplete, or unreadable exchangeInfo response cancels the round before ticker processing.",
         "No contract is added or removed based on a hard-coded symbol list; eligibility is recalculated from the current exchangeInfo response and configured excluded_assets on each round.",
@@ -65,10 +67,10 @@
       ],
       "priority": 3,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-002 (contract eligibility and PRICE_FILTER)."
     },
     {
-      "id": "US-004",
+      "id": "TASK-004",
       "title": "Full-market 24h snapshot in a single fetch",
       "description": "As an operator, I want the whole market summary in one fetch so data fetches stay at the minimum of three per round.",
       "acceptanceCriteria": [
@@ -76,7 +78,7 @@
         "The response must be a JSON array of ticker objects; an object response, empty response, malformed JSON, or unreadable response cancels the round.",
         "The all-symbol response is indexed by its symbol field; every exchange-eligible symbol from the same round must have exactly one matching ticker record.",
         "A duplicated symbol in the ticker response or a missing expected eligible symbol cancels the entire round; the program does not silently build a partial-market ranking.",
-        "Read symbol, lastPrice, priceChangePercent, quoteVolume, openTime, and closeTime from this one ticker response; do not combine values from separate requests or earlier rounds.",
+        "Read symbol, lastPrice, priceChangePercent, quoteVolume, openTime, and closeTime from this one ticker response; all data must belong to the same round and no previous-round value may be used.",
         "Ticker records for symbols not eligible under the same round exchangeInfo response are ignored after duplicate-symbol validation.",
         "No per-symbol ticker/24hr requests, secondary market-data endpoint, cache, or previous-round value is used to complete the snapshot.",
         "A normal round consists of exactly three Binance REST requests: /fapi/v1/time (weight 1), /fapi/v1/exchangeInfo (weight 1), and /fapi/v1/ticker/24hr without symbol (weight 40). The reviewed reference total is 42 request-weight units and must be revalidated against the official endpoint documentation before production if Binance changes its limits.",
@@ -84,10 +86,10 @@
       ],
       "priority": 4,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-003 (single all-symbol 24h ticker snapshot)."
     },
     {
-      "id": "US-005",
+      "id": "TASK-005",
       "title": "Volume and data-validity filtering",
       "description": "As an operator, I want only contracts with sufficient traded value and valid fields to reach the ranking.",
       "acceptanceCriteria": [
@@ -96,7 +98,7 @@
         "Zero, negative, empty, malformed, or non-finite quoteVolume values exclude that pair from ranking.",
         "A missing, malformed, non-finite, zero, or negative lastPrice excludes that pair from ranking.",
         "A missing, malformed, or non-finite priceChangePercent excludes that pair from ranking.",
-        "openTime and closeTime must be readable non-negative integer millisecond timestamps, and openTime must not be later than closeTime; invalid timestamps cancel the entire round because the freshness check cannot be completed safely.",
+        "openTime and closeTime must be non-negative integer millisecond timestamps and openTime must not be later than closeTime; an invalid timestamp cancels the entire round because snapshot freshness cannot be checked safely.",
         "No float is used for market-value parsing, filtering, sorting, or comparison; conversion to display text occurs only after ranking.",
         "After all filters, at least 10 distinct eligible pairs must remain; fewer than 10 cancels the entire report and records the reason.",
         "A report is never built from partially validated data; any round-level integrity or timestamp failure cancels the whole round, while invalid per-pair numeric market values are excluded according to the rules above.",
@@ -104,16 +106,16 @@
       ],
       "priority": 5,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-004 and the numeric validity rules in US-006."
     },
     {
-      "id": "US-006",
+      "id": "TASK-006",
       "title": "Data freshness check against Binance reference time",
       "description": "As an operator, I want the program to reject market data that does not meet the 5-minute freshness bound so stale information is never sent.",
       "acceptanceCriteria": [
         "Measure freshness only against the official Binance serverTime retrieved for the same round; never use the computer wall clock for this calculation.",
-        "For each exchange-eligible symbol successfully joined to the ticker snapshot, compute age_ms = serverTime - closeTime before applying the quote-volume ranking filter.",
-        "Every joined eligible symbol must satisfy 0 <= age_ms <= max_data_age_minutes * 60 * 1000; a future closeTime or a value older than the configured bound cancels the entire round.",
+        "For every exchange-eligible symbol joined to the same-round ticker snapshot, compute age_ms = serverTime - closeTime before applying the quote-volume filter.",
+        "Every joined eligible symbol must satisfy 0 <= age_ms <= max_data_age_minutes * 60 * 1000; a future closeTime or a closeTime older than the configured bound cancels the entire round.",
         "A missing, empty, malformed, or unreadable closeTime cancels the entire round because freshness cannot be verified.",
         "The default freshness bound is 5 minutes and is configurable only through settings.json max_data_age_minutes.",
         "Document that this check validates the ticker response closeTime against Binance server time; it is not a separate verification of the timestamp of each symbol's latest trade.",
@@ -121,10 +123,10 @@
       ],
       "priority": 6,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-005 (bounded closeTime freshness check)."
     },
     {
-      "id": "US-007",
+      "id": "TASK-007",
       "title": "Top-5 and bottom-5 ranking with deterministic ordering",
       "description": "As an operator, I want the program to pick the five highest and five lowest 24h changes in a fixed, reproducible order.",
       "acceptanceCriteria": [
@@ -139,19 +141,19 @@
       ],
       "priority": 7,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-007 (deterministic top-5/bottom-5 ranking)."
     },
     {
-      "id": "US-008",
+      "id": "TASK-008",
       "title": "Build and send the hourly Telegram report",
       "description": "As an operator, I want to receive one consistent, readable text report every hour.",
       "acceptanceCriteria": [
         "Build exactly one plain-text Telegram message for each fully successful monitoring round; do not send when any upstream validation or ranking step cancels the round.",
         "Use Telegram Bot API sendMessage with the configured chat_id and report text; do not add a parse_mode or message entities, so the report is sent as plain text.",
-        "Display the report reference time in UTC using the Indonesian date format, for example 01 Desember 2026 | 00:00 UTC; month names are generated consistently without relying on the operating-system locale.",
+        "Display the report reference time in UTC using the Indonesian date format, for example 01 Desember 2026 | 00:00 UTC; generate month names from a fixed Indonesian month-name mapping, not the operating-system locale.",
         "Display all ten ranked contracts, each with symbol, signed percentage change to exactly one decimal place, last price, and 24h quoteVolume with the USDT unit.",
         "Format lastPrice using the decimal scale derived from the normalized PRICE_FILTER tickSize for that symbol; do not use pricePrecision as a substitute.",
-        "Display quoteVolume as a USDT-denominated traded value and preserve enough numeric precision for an informative report.",
+        "Display quoteVolume as a USDT-denominated traded value; format it consistently with thousands separators and two fractional digits without using locale-dependent formatting.",
         "The final message must be no longer than 4,096 characters; if it exceeds the Telegram limit, fail before sending rather than truncate, split, or send a partial ranking.",
         "Record delivery success only when Telegram returns a successful HTTP response and a valid Bot API JSON response with ok=true and a returned result; otherwise record the appropriate failure or unconfirmed outcome.",
         "If the request may have reached Telegram but the result is unknown, record delivery as unconfirmed and do not resend automatically.",
@@ -160,10 +162,10 @@
       ],
       "priority": 8,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-008 (plain-text report and Telegram delivery)."
     },
     {
-      "id": "US-009",
+      "id": "TASK-009",
       "title": "Telegram delivery failure and retry handling",
       "description": "As an operator, I want the program to retry delivery only when a failure is confirmed to have happened before Telegram received the message.",
       "acceptanceCriteria": [
@@ -181,57 +183,55 @@
       ],
       "priority": 9,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-009 (safe Telegram retry behavior)."
     },
     {
-      "id": "US-010",
+      "id": "TASK-010",
       "title": "Binance rate-limit and block handling (429 / 418)",
       "description": "As an operator, I want the program to stop fetching when Binance warns or blocks it so the situation is not worsened.",
       "acceptanceCriteria": [
         "Inspect Binance response headers matching X-MBX-USED-WEIGHT-(intervalNum)(intervalLetter), such as X-MBX-USED-WEIGHT-1M; do not expect a header named only X-MBX-USED-WEIGHT.",
         "Record the actual usage header name and value when present; missing usage headers do not invalidate otherwise valid market data.",
         "On HTTP 429 from any Binance request, stop all further Binance requests for that round immediately and cancel the round.",
-        "Read Retry-After from the 429 response when present and valid as a non-negative delay; do not invent a delay when it is absent or invalid, and never retry the failed round immediately.",
-        "When a valid Retry-After is present, persist a UTC not-before time in state.json and prevent every later Binance data request from starting before that time; the next routine run must also respect the next scheduled UTC hour boundary.",
-        "If the Retry-After deadline extends beyond an hourly boundary, skip that boundary and resume at the first future scheduled UTC boundary after the deadline; do not backfill missed reports.",
-        "A pending 429 wait is preserved across process restarts; the program must not discard a persisted not-before value and issue market-data requests early.",
-        "After a restart with an active persisted 429 deadline, evaluate the stored UTC deadline once, then enforce the remaining wait with time.monotonic(); do not query Binance while the wait is active. A synchronized operating-system UTC clock is required to evaluate the persisted deadline safely after reboot.",
-        "On HTTP 418, persist binance_418_halt=true, blocked_at_utc, and a concise manual_recovery_note, then stop the entire program with exit code 78.",
-        "The 418 marker is a conservative local permanent halt policy until an operator manually reviews and clears it; it does not claim that Binance itself imposes a permanent ban.",
+        "Read Retry-After from the 429 response when present and valid as a non-negative number of seconds; do not invent a delay when absent or invalid, and never retry the failed round immediately. For a valid value, persist next_fetch_not_before_utc as synchronized host UTC at response receipt plus Retry-After; this also works when the 429 response is from /fapi/v1/time.",
+        "During the current process, enforce the remaining 429 wait with time.monotonic(); after a restart, evaluate the persisted UTC deadline once and then use time.monotonic(). The host UTC clock must be synchronized for persisted deadlines. Report timestamps and normal hourly scheduling continue to use Binance serverTime, not host wall-clock time.",
+        "If the persisted 429 deadline crosses an hourly boundary, skip any boundary earlier than the deadline and resume at the first UTC hour boundary not earlier than the deadline; do not backfill missed reports.",
+        "A pending 429 wait is preserved across process restarts; the program must not discard a persisted not-before value and issue any Binance request early.",
+        "On HTTP 418, set and persist binance_418_halt=true and blocked_at_utc; when Retry-After is a valid non-negative number of seconds, also store blocked_until_utc as synchronized host UTC at response receipt plus Retry-After. The local halt remains active after that expected expiry and requires manual review and clearance.",
         "When the 418 marker is present at startup, the program exits with code 78 before making any Binance request, including the server-time endpoint; automatic restart must not clear the marker.",
-        "Unit tests simulate 429 with and without Retry-After, malformed Retry-After, round cancellation, persisted wait across restart, 418 persistence, exit code 78, and startup short-circuit before any fetch; tests pass."
+        "Unit tests simulate 429 with and without Retry-After, malformed Retry-After, cancellation after 429, persisted wait across restart, a 429 from the server-time endpoint, 418 persistence, exit code 78, and startup short-circuit before any fetch; tests pass."
       ],
       "priority": 10,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-010 (Binance 429/418, rate-limit headers, persisted control state)."
     },
     {
-      "id": "US-011",
+      "id": "TASK-011",
       "title": "Request timeouts, dual run modes, and UTC scheduling loop",
       "description": "As an operator, I want the program to run on a fixed hourly UTC schedule without parallel checks, and to support one-shot and routine modes.",
       "acceptanceCriteria": [
         "All Binance and Telegram HTTP requests use request_timeout_seconds from settings.json; with requests, the configured single timeout value applies to both connection establishment and response-read waiting.",
         "Document that the requests timeout is not a guaranteed total wall-clock completion limit; the overall call can take longer in some connection/address scenarios.",
         "A Binance request failure cancels the current round and is not automatically refetched; HTTP 429 and 418 follow the dedicated state and halt rules in US-010.",
-        "python main.py --once performs one complete pipeline immediately after configuration/state validation and server-time synchronization when no persisted 429 wait is active; when a wait is active, it waits until the minimum permitted time, then runs once and exits.",
+        "python main.py --once performs one complete pipeline immediately after configuration/state validation and server-time synchronization when no persisted 429 wait is active; when a persisted 429 wait is active, it waits until the minimum permitted time, then runs once and exits.",
         "python main.py starts the routine loop and schedules checks on future UTC hour boundaries.",
         "One-shot and routine modes share the same Binance fetch, validation, filtering, ranking, report-building, and Telegram-delivery pipeline.",
         "After each routine wait, the program obtains fresh Binance server time before market-data requests and recalculates the next future UTC boundary without using local-time scheduling.",
-        "The program never runs overlapping checks, never starts a second check while the previous check is active, and uses the internal scheduler as the sole hourly scheduler.",
+        "The program never runs overlapping checks; a non-blocking cross-process lock shared by --once and routine mode ensures only one process runs at a time, and the internal scheduler is the sole hourly scheduler.",
         "Missed hourly checks caused by downtime or a long-running round are skipped; the program never sends catch-up reports for past boundaries.",
-        "Unit tests cover mode dispatch, immediate one-shot behavior, shared pipeline use, timeout application, no Binance auto-refetch, single-instance execution, UTC scheduling, and skipped missed checks; tests pass."
+        "Unit tests cover mode dispatch, immediate one-shot behavior, shared pipeline use, timeout application, no Binance auto-refetch, cross-process single-instance locking, UTC scheduling, round-duration accounting, and skipped missed checks; tests pass."
       ],
       "priority": 11,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-011, US-012, and US-013 (timeouts, scheduling, no overlap, run modes)."
     },
     {
-      "id": "US-012",
+      "id": "TASK-012",
       "title": "Log rotation with 7-file retention and secret masking",
       "description": "As an operator, I want every activity and failure recorded without filling the disk or leaking secrets.",
       "acceptanceCriteria": [
         "Write logs to files under logs/ using Python TimedRotatingFileHandler with when=\"midnight\" and utc=True.",
-        "Set backupCount to log_retention_files - 1; with log_retention_files=7, retain at most six rotated backups plus the active file, for a total of seven log files.",
+        "Set backupCount to log_retention_files - 1; with log_retention_files=7, retain at most six rotated backups plus the active file, for a total of seven log files. Validate log_retention_files in the range 1..7.",
         "Configure the log formatter to render every timestamp in UTC explicitly; utc=True on the rotation handler alone is not sufficient to define the line timestamp timezone.",
         "Logs record check start/end, eligible-pair count, filtered-pair count, ten ranked results, send outcome, cancellation reasons, Binance request timing/status, rate-limit usage headers when available, and sanitized errors.",
         "Never log the Telegram bot token, full Telegram request URL, secret values, or unredacted request/response data that could expose credentials; mask the destination where appropriate.",
@@ -240,10 +240,10 @@
       ],
       "priority": 12,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-015 (UTC logs, retention, and secret masking)."
     },
     {
-      "id": "US-013",
+      "id": "TASK-013",
       "title": "Deployment artifacts: Windows Task Scheduler, Ubuntu systemd, and secrets hardening",
       "description": "As an operator, I want the program to auto-restart after reboot on both Windows and Ubuntu without manual action.",
       "acceptanceCriteria": [
@@ -251,16 +251,17 @@
         "Set Windows Task Scheduler MultipleInstancesPolicy = IgnoreNew and do not add an hourly trigger because the application owns hourly scheduling.",
         "Do not configure Task Scheduler to restart the process automatically after failure; a local 418 halt must remain effective until manual operator recovery.",
         "Ubuntu deployment provides one systemd service with an absolute ExecStart command and explicit WorkingDirectory; use Type=simple for the long-running routine process.",
-        "Place StartLimitIntervalSec=1800 and StartLimitBurst=3 in the systemd [Unit] section; place Restart=on-failure, RestartSec=300, and RestartPreventExitStatus=78 in the [Service] section; place WantedBy=multi-user.target in [Install].",
-        "Implement exit codes consistently: 0 for successful one-shot completion or clean shutdown, 1 for general runtime failure, 2 for invalid configuration, and 78 for Binance HTTP 418 local halt.",
+        "Place StartLimitIntervalSec=1800 and StartLimitBurst=3 in the systemd [Unit] section; place Restart=on-failure, RestartSec=300, and RestartPreventExitStatus=2 78 in the [Service] section; place WantedBy=multi-user.target in [Install].",
+        "Implement exit codes consistently: 0 for successful one-shot completion or clean shutdown, 1 for general runtime failure, 2 for invalid configuration or required state, and 78 for Binance HTTP 418 local halt.",
         "At startup, validate and read state.json before any Binance request; if the 418 marker is present, exit 78 without fetching data or clearing the marker.",
         "After reboot, routine mode schedules the first check at the next future UTC hour boundary; missed checks are never back-filled.",
         "Protect runtime secrets.json with chmod 600 on Ubuntu and a Windows ACL that grants read access only to the runner account and authorized administrators; the runner account must be able to read it.",
-        "Unit or deployment tests verify exit-code mapping, startup halt short-circuit, Task Scheduler single-instance/startup configuration, and systemd restart/rate-limit section placement; tests pass."
+        "Unit or deployment tests verify exit-code mapping, startup halt short-circuit, Task Scheduler single-instance/startup configuration, and systemd restart/rate-limit section placement; tests pass.",
+        "After HTTP 418, the operator must verify blocked_until_utc when available and inspect the underlying cause before manually clearing binance_418_halt; restart policies must never clear or bypass the marker."
       ],
       "priority": 13,
       "passes": false,
-      "notes": ""
+      "notes": "Implements PRD US-014 and US-016 (deployment restart policy and secret-file permissions)."
     }
   ]
 }
