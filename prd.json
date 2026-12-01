@@ -108,7 +108,7 @@
         "Unit tests with injected fake time, monotonic clock, and sleep cover valid and invalid serverTime payloads, cancellation on failure, timezone independence, estimate arithmetic, boundary selection including exactly-on-boundary, slow-round accounting, skipped boundaries, early wake re-wait, late wake single run, startup sync retry, and one-shot immediate execution; tests pass."
       ],
       "priority": 6,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-001 and the UTC timing rules of US-012 and US-014; supports FR-01, FR-30, FR-31, FR-41, FR-43."
     },
     {

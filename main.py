@@ -893,6 +893,7 @@ class BinanceResponse:
     payload: Any
     usage_header: Optional[str]
     usage_value: Optional[str]
+    received_monotonic: float
 
 
 def _usage_header(headers: Any) -> Tuple[Optional[str], Optional[str]]:
@@ -978,6 +979,16 @@ class BinanceClient:
     def begin_round(self) -> None:
         """Clear the cancellation of the previous round."""
         self._round_error = None
+
+    @property
+    def monotonic(self) -> Callable[[], float]:
+        """The monotonic counter. It never moves backwards."""
+        return self._monotonic
+
+    @property
+    def sleep(self) -> Callable[[float], None]:
+        """The wait function. It is injectable, so the tests never really wait."""
+        return self._sleep
 
     def _remaining_wait_seconds(self) -> float:
         """Return the seconds that still have to be waited before a request."""
@@ -1071,7 +1082,10 @@ class BinanceClient:
                 )
             ) from exc
 
-        duration_ms = self._elapsed_ms(started)
+        # The moment the answer arrived. It anchors the estimate of the
+        # Binance time, so it is read before the body is decoded.
+        received_monotonic = self._monotonic()
+        duration_ms = (received_monotonic - started) * 1000.0
         status = response.status_code
         usage_header, usage_value = _usage_header(response.headers)
         self._events.binance_request(
@@ -1093,12 +1107,21 @@ class BinanceClient:
             payload=self._decode(endpoint, response),
             usage_header=usage_header,
             usage_value=usage_value,
+            received_monotonic=received_monotonic,
         )
 
     def _cancel(self, error: BinanceError) -> BinanceError:
         """Remember the failure that cancels the round and return it."""
         self._round_error = error
         return error
+
+    def cancel_round(self, error: BinanceError) -> BinanceError:
+        """Cancel the round with a failure the client did not raise itself.
+
+        The round pipeline uses it when a successful answer turns out to hold
+        unusable data, for example a server time that is not a timestamp.
+        """
+        return self._cancel(error)
 
     def _elapsed_ms(self, started: float) -> float:
         return (self._monotonic() - started) * 1000.0
@@ -1155,6 +1178,190 @@ class BinanceClient:
             % (endpoint, format_utc_timestamp(changes.get("blocked_until_utc"))),
         )
         return self._cancel(error)
+
+
+# ---------------------------------------------------------------------------
+# Server time and UTC scheduling arithmetic
+# ---------------------------------------------------------------------------
+
+SERVER_TIME_ENDPOINT = "/fapi/v1/time"
+
+# The number of times the wait for a boundary is re-evaluated. Each round
+# re-reads the official server time, so a wait that ends early is corrected
+# instead of being trusted blindly.
+_MAX_BOUNDARY_WAIT_ROUNDS = 4
+
+
+class ServerTimeError(BinanceError):
+    """The official server time could not be used.
+
+    The round is cancelled. The program never falls back to the wall clock of
+    the computer.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class BinanceTime:
+    """The official Binance time of one round and the estimate derived from it.
+
+    ``server_time_ms`` is the value the exchange reported. The estimate adds
+    the monotonic time that passed since the answer was received, so it moves
+    forward without ever consulting the wall clock of the computer.
+    """
+
+    server_time_ms: int
+    received_monotonic: float
+
+    def estimate_ms(self, monotonic_now: float) -> int:
+        """Return the estimated Binance time in milliseconds."""
+        elapsed_ms = int((monotonic_now - self.received_monotonic) * 1000)
+        return self.server_time_ms + elapsed_ms
+
+    def reference_datetime(self) -> datetime:
+        """Return the report reference time: the server time cut to the minute."""
+        return datetime.fromtimestamp(
+            (self.server_time_ms // 60000) * 60, tz=timezone.utc
+        )
+
+
+def parse_server_time(payload: Any) -> int:
+    """Return the server time in milliseconds from a time answer.
+
+    Only a positive integer is accepted. A boolean, a float, a string, zero,
+    a negative number, and a missing value are all invalid. The function never
+    falls back to the wall clock of the computer.
+    """
+    if not isinstance(payload, dict):
+        raise ServerTimeError("server_time_invalid_payload")
+    if "serverTime" not in payload:
+        raise ServerTimeError("server_time_missing")
+    value = payload["serverTime"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ServerTimeError("server_time_invalid_value")
+    if value <= 0:
+        raise ServerTimeError("server_time_invalid_value")
+    return value
+
+
+def fetch_server_time(client: BinanceClient) -> BinanceTime:
+    """Fetch and validate the official Binance time of the current round.
+
+    A failure cancels the round before any other market data is fetched.
+    """
+    response = client.get(SERVER_TIME_ENDPOINT)
+    try:
+        server_time_ms = parse_server_time(response.payload)
+    except ServerTimeError as error:
+        client.cancel_round(error)
+        raise
+    return BinanceTime(
+        server_time_ms=server_time_ms, received_monotonic=response.received_monotonic
+    )
+
+
+def next_hour_boundary(estimate_ms: int) -> int:
+    """Return the first UTC hour boundary strictly after the estimate.
+
+    A moment that lies exactly on a boundary belongs to the hour that just
+    ended, so the next boundary is the following one.
+    """
+    hour_ms = 3600 * 1000
+    return (estimate_ms // hour_ms + 1) * hour_ms
+
+
+def boundary_datetime(boundary_ms: int) -> datetime:
+    """Return an hour boundary as a timezone-aware UTC moment."""
+    return datetime.fromtimestamp(boundary_ms / 1000.0, tz=timezone.utc)
+
+
+class BinanceTimeScheduler:
+    """Reads the official Binance time and keeps the hourly schedule.
+
+    The schedule is built on the estimate of the Binance time, which is the
+    server time of the round plus the monotonic time that passed since the
+    answer arrived. The wall clock of the computer is never read, so a change
+    of the time zone or of the clock cannot move a report or shorten a wait.
+    """
+
+    def __init__(self, client: BinanceClient, events: "MonitorLogger") -> None:
+        self._client = client
+        self._events = events
+
+    def estimate_ms(self, current: BinanceTime) -> int:
+        """Return the current estimate of the Binance time in milliseconds."""
+        return current.estimate_ms(self._client.monotonic())
+
+    def next_boundary_ms(self, current: BinanceTime) -> int:
+        """Return the first hour boundary strictly after the current estimate."""
+        return next_hour_boundary(self.estimate_ms(current))
+
+    def synchronize(self) -> BinanceTime:
+        """Read the official time at startup and compute the first boundary.
+
+        This read is outside the three counted requests of a round. When it
+        fails, the failure is logged and the read is repeated every
+        STARTUP_SYNC_RETRY_SECONDS until it succeeds, so a reboot before the
+        network is ready does not leave the program idle.
+
+        A rate limit is handled by the client: the wait is stored and is
+        honoured before the next request, so the read is only repeated after
+        that deadline and never before it. A local halt is not retried: it
+        ends the program.
+        """
+        while True:
+            self._client.begin_round()
+            try:
+                return fetch_server_time(self._client)
+            except BinanceHalt:
+                raise
+            except BinanceRateLimited as error:
+                # The client waits out the stored deadline before the next
+                # request, so no delay of its own is invented here.
+                self._events.cancellation(
+                    "binance_rate_limited",
+                    "context=startup time synchronization retry_after=%s"
+                    % error.retry_after,
+                )
+                if error.retry_after is not None:
+                    continue
+            except BinanceError as error:
+                self._events.error("startup time synchronization", error)
+            self._events.info(
+                "startup time synchronization retry",
+                "delay_seconds=%d" % STARTUP_SYNC_RETRY_SECONDS,
+            )
+            self._client.sleep(float(STARTUP_SYNC_RETRY_SECONDS))
+
+    def wait_for_boundary(self, boundary_ms: int, current: BinanceTime) -> BinanceTime:
+        """Wait for the boundary and return the fresh server time of that moment.
+
+        The official server time is read again after the wait. When the fresh
+        time is still earlier than the boundary, the remainder is waited out
+        and the time is read again, so a round never starts before its
+        boundary. A late wake runs exactly one round; missed boundaries are
+        skipped and never replayed.
+        """
+        for _ in range(_MAX_BOUNDARY_WAIT_ROUNDS):
+            remaining_ms = boundary_ms - self.estimate_ms(current)
+            if remaining_ms > 0:
+                self._events.info(
+                    "waiting for the hour boundary",
+                    "target=%s remaining_seconds=%.1f"
+                    % (
+                        boundary_datetime(boundary_ms).strftime("%Y-%m-%d %H:%M UTC"),
+                        remaining_ms / 1000.0,
+                    ),
+                )
+                self._client.sleep(remaining_ms / 1000.0)
+            current = fetch_server_time(self._client)
+            if self.estimate_ms(current) >= boundary_ms:
+                return current
+        raise ServerTimeError("hour_boundary_not_reached")
 
 
 # ---------------------------------------------------------------------------
@@ -1377,29 +1584,75 @@ class RunContext:
 Runner = Callable[[RunContext], int]
 
 
+def run_round(context: RunContext, binance_time: BinanceTime) -> int:
+    """Perform one monitoring round with the official time of that round.
+
+    The market data pipeline is delivered by the later work items, so the
+    round cannot be reported yet. The official time is already read and
+    validated when this is reached.
+    """
+    # ponytail: the round pipeline lands with the contract list, the market
+    # summary, and the Telegram sender; replace this body with the shared
+    # pipeline call.
+    context.events.info(
+        "round pipeline unavailable",
+        "mode=%s" % ("once" if context.options.once else "routine"),
+    )
+    return EXIT_CODE_RUNTIME_FAILURE
+
+
 def run_once(context: RunContext) -> int:
     """Run a single monitoring round.
 
-    The market pipeline is delivered by the later scheduled work items, so the
-    one-shot mode cannot report yet. The startup sequence is already complete
-    when this is reached.
+    The official server time is read immediately before the round, so a stored
+    HTTP 429 wait is honoured first and the one-shot mode never waits for an
+    hour boundary.
     """
-    # ponytail: the round pipeline lands with the Binance client and the
-    # Telegram sender; replace this body with the shared run_round() call.
-    context.events.info("round pipeline unavailable", "mode=once")
-    return EXIT_CODE_RUNTIME_FAILURE
+    context.binance.begin_round()
+    try:
+        binance_time = fetch_server_time(context.binance)
+    except BinanceHalt:
+        raise
+    except BinanceError as error:
+        context.events.cancellation(
+            "server_time_unavailable",
+            "reason=%s" % getattr(error, "reason", type(error).__name__),
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+    return run_round(context, binance_time)
 
 
 def run_routine(context: RunContext) -> int:
     """Run the routine hourly monitoring loop.
 
-    The hourly schedule and the round pipeline are delivered by the later
-    scheduled work items.
+    The official time is read once at startup to find the first future hour
+    boundary. That read is outside the three counted requests of a round.
+    Every round then reads the official time again, waits for its boundary,
+    and runs. A missed boundary is skipped and never replayed.
+
+    A cancelled round is logged and the loop continues at the next boundary.
+    Only a local halt stops the program.
     """
-    # ponytail: the routine loop lands with the scheduler; replace this body
-    # with the hourly boundary loop.
-    context.events.info("round pipeline unavailable", "mode=routine")
-    return EXIT_CODE_RUNTIME_FAILURE
+    scheduler = BinanceTimeScheduler(context.binance, context.events)
+    current = scheduler.synchronize()
+    while True:
+        boundary_ms = scheduler.next_boundary_ms(current)
+        context.binance.begin_round()
+        try:
+            current = scheduler.wait_for_boundary(boundary_ms, current)
+        except BinanceHalt:
+            raise
+        except BinanceError as error:
+            context.events.cancellation(
+                "server_time_unavailable",
+                "reason=%s" % getattr(error, "reason", type(error).__name__),
+            )
+            # The time anchor is stale now, so it is read again before the
+            # next boundary is computed. The read is repeated until it
+            # succeeds, so a network outage does not stop the service.
+            current = scheduler.synchronize()
+            continue
+        run_round(context, current)
 
 
 def main(argv: Optional[Sequence[str]] = None, runner: Optional[Runner] = None) -> int:

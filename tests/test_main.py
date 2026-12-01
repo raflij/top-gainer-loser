@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -2024,6 +2024,652 @@ class BinanceHaltPropagationTests(unittest.TestCase):
         lock = main.InstanceLock(self.directory / ".instance.lock")
         lock.acquire()
         self.addCleanup(lock.release)
+
+
+class FakeClock:
+    """A deterministic clock for the server time and the schedule.
+
+    The server time moves forward with the monotonic counter, so a test can
+    let time pass without ever touching the wall clock of the computer.
+    """
+
+    def __init__(self, server_ms):
+        self.server_ms = server_ms
+        self.monotonic = 0.0
+        self.slept = []
+        # Durations that replace the requested wait, so a test can let a sleep
+        # end early.
+        self.actual_sleeps = []
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        actual = self.actual_sleeps.pop(0) if self.actual_sleeps else seconds
+        self.monotonic += actual
+        self.server_ms += int(actual * 1000)
+
+    def monotonic_now(self):
+        return self.monotonic
+
+    def utc_now(self):
+        return datetime.fromtimestamp(self.server_ms / 1000.0, tz=timezone.utc)
+
+
+class FakeTimeSession:
+    """Answers the time endpoint from a clock and refuses every other one."""
+
+    def __init__(self, clock, payload=None, error=None, failures=0):
+        self.clock = clock
+        self.payload = payload
+        self.error = error
+        self.failures = failures
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append({"url": url, "params": params, "timeout": timeout})
+        if self.failures > 0:
+            self.failures -= 1
+            if self.error is not None:
+                raise self.error
+        if url.endswith("/fapi/v1/time"):
+            if self.payload is not None:
+                return FakeResponse(payload=self.payload)
+            return FakeResponse(payload={"serverTime": self.clock.server_ms})
+        raise AssertionError("unexpected endpoint %s" % url)
+
+
+class NoWallClock(datetime):
+    """A datetime that refuses to read the wall clock of the computer."""
+
+    @classmethod
+    def now(cls, tz=None):
+        raise AssertionError("the wall clock of the computer was read")
+
+    @classmethod
+    def utcnow(cls):
+        raise AssertionError("the wall clock of the computer was read")
+
+
+class RoundLimitReached(Exception):
+    """Stops a routine loop after the wanted number of rounds."""
+
+
+class ServerTimeTests(unittest.TestCase):
+    """The official Binance time is the only reference the program uses."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.state_path = self.directory / "state.json"
+        self.store = main.RuntimeStateStore(
+            path=self.state_path, state=main.RuntimeState()
+        )
+        main.write_state(self.state_path, self.store.state)
+        # 2026-12-01T10:00:00Z in milliseconds.
+        self.clock = FakeClock(1796119200000)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def client(self, session=None):
+        return main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session if session is not None else FakeTimeSession(self.clock),
+            monotonic=self.clock.monotonic_now,
+            utc_now=self.clock.utc_now,
+            sleep=self.clock.sleep,
+        )
+
+    def context(self, client=None):
+        return main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client if client is not None else self.client(),
+        )
+
+    # -- the payload ------------------------------------------------------
+
+    def test_a_positive_integer_server_time_is_accepted(self):
+        value = main.parse_server_time({"serverTime": 1796119200000})
+        self.assertEqual(value, 1796119200000)
+
+    def test_a_boolean_server_time_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time({"serverTime": True})
+
+    def test_a_float_server_time_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time({"serverTime": 1796119200000.0})
+
+    def test_a_string_server_time_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time({"serverTime": "1796119200000"})
+
+    def test_a_zero_server_time_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time({"serverTime": 0})
+
+    def test_a_negative_server_time_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time({"serverTime": -1})
+
+    def test_a_missing_server_time_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time({})
+
+    def test_a_payload_that_is_not_an_object_is_rejected(self):
+        with self.assertRaises(main.ServerTimeError):
+            main.parse_server_time([1796119200000])
+
+    # -- the request ------------------------------------------------------
+
+    def test_the_time_endpoint_is_fetched(self):
+        session = FakeTimeSession(self.clock)
+        main.fetch_server_time(self.client(session))
+        self.assertEqual(
+            session.calls[0]["url"], "https://fapi.binance.com/fapi/v1/time"
+        )
+
+    def test_an_invalid_payload_cancels_the_round(self):
+        session = FakeTimeSession(self.clock, payload={"serverTime": "later"})
+        client = self.client(session)
+        with self.assertRaises(main.ServerTimeError):
+            main.fetch_server_time(client)
+        with self.assertRaises(main.ServerTimeError):
+            client.get("/fapi/v1/exchangeInfo")
+        self.assertEqual(len(session.calls), 1)
+
+    def test_a_failed_time_request_cancels_the_round_before_other_data(self):
+        import requests
+
+        session = FakeTimeSession(
+            self.clock, error=requests.exceptions.ConnectionError("no network"), failures=1
+        )
+        client = self.client(session)
+        with self.assertRaises(main.BinanceRequestError):
+            main.fetch_server_time(client)
+        self.assertEqual(len(session.calls), 1)
+
+    def test_the_wall_clock_of_the_computer_is_never_read(self):
+        original = main.datetime
+        main.datetime = NoWallClock
+        self.addCleanup(lambda: setattr(main, "datetime", original))
+        session = FakeTimeSession(self.clock)
+        current = main.fetch_server_time(self.client(session))
+        self.assertEqual(current.server_time_ms, 1796119200000)
+
+    def test_the_estimate_does_not_read_the_wall_clock_of_the_computer(self):
+        original = main.datetime
+        main.datetime = NoWallClock
+        self.addCleanup(lambda: setattr(main, "datetime", original))
+        current = main.BinanceTime(server_time_ms=1000, received_monotonic=100.0)
+        self.assertEqual(current.estimate_ms(100.5), 1500)
+        self.assertEqual(
+            current.reference_datetime(), datetime(1970, 1, 1, 0, 0, tzinfo=timezone.utc)
+        )
+
+    def test_the_reference_time_of_the_round_is_utc_and_independent(self):
+        session = FakeTimeSession(self.clock)
+        current = main.fetch_server_time(self.client(session))
+        reference = current.reference_datetime()
+        self.assertEqual(reference.utcoffset(), timedelta(0))
+        self.assertEqual(reference, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc))
+
+    def test_the_estimate_is_anchored_at_the_moment_the_answer_arrived(self):
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        response = client.get("/fapi/v1/time")
+        self.assertEqual(response.received_monotonic, self.clock.monotonic)
+
+    # -- the estimate -----------------------------------------------------
+
+    def test_the_estimate_adds_the_monotonic_time_since_the_answer(self):
+        current = main.BinanceTime(server_time_ms=1000, received_monotonic=100.0)
+        self.assertEqual(current.estimate_ms(100.0), 1000)
+        self.assertEqual(current.estimate_ms(100.5), 1500)
+        self.assertEqual(current.estimate_ms(101.25), 2250)
+
+    def test_the_estimate_moves_forward_with_the_monotonic_counter(self):
+        current = main.BinanceTime(server_time_ms=1000, received_monotonic=100.0)
+        first = current.estimate_ms(100.0)
+        second = current.estimate_ms(200.0)
+        self.assertGreater(second, first)
+
+    def test_the_reference_time_is_the_server_time_cut_to_the_minute(self):
+        current = main.BinanceTime(
+            server_time_ms=1796119200123, received_monotonic=0.0
+        )
+        reference = current.reference_datetime()
+        self.assertEqual(
+            reference, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual(reference.tzinfo, timezone.utc)
+
+    def test_the_reference_time_does_not_depend_on_the_time_zone(self):
+        current = main.BinanceTime(
+            server_time_ms=1796119200123, received_monotonic=0.0
+        )
+        reference = current.reference_datetime()
+        self.assertEqual(reference.utcoffset(), timedelta(0))
+        self.assertEqual(reference.hour, 10)
+        self.assertEqual(reference.minute, 0)
+        self.assertEqual(reference.day, 1)
+        self.assertEqual(reference.month, 12)
+        self.assertEqual(reference.year, 2026)
+
+    def test_the_estimate_datetime_is_utc(self):
+        current = main.BinanceTime(
+            server_time_ms=1796119200000, received_monotonic=0.0
+        )
+        moment = datetime.fromtimestamp(
+            current.estimate_ms(0.0) / 1000.0, tz=timezone.utc
+        )
+        self.assertEqual(moment.tzinfo, timezone.utc)
+        self.assertEqual(moment, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc))
+
+
+class HourBoundaryTests(unittest.TestCase):
+    """The next target is the first hour boundary strictly after the estimate."""
+
+    def test_the_boundary_after_a_moment_inside_an_hour(self):
+        self.assertEqual(
+            main.next_hour_boundary(1796119200000), 1796122800000
+        )
+
+    def test_a_moment_exactly_on_a_boundary_belongs_to_the_hour_that_ended(self):
+        boundary = main.next_hour_boundary(1796119200000)
+        self.assertEqual(main.next_hour_boundary(boundary), boundary + 3600000)
+
+    def test_a_moment_one_millisecond_after_a_boundary_moves_to_the_next_hour(self):
+        boundary = main.next_hour_boundary(1796119200000)
+        self.assertEqual(
+            main.next_hour_boundary(boundary + 1), boundary + 3600000
+        )
+
+    def test_a_moment_one_millisecond_before_a_boundary_keeps_that_boundary(self):
+        boundary = main.next_hour_boundary(1796119200000)
+        self.assertEqual(main.next_hour_boundary(boundary - 1), boundary)
+
+    def test_the_boundary_is_rendered_in_utc(self):
+        moment = main.boundary_datetime(1796122800000)
+        self.assertEqual(moment, datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc))
+        self.assertEqual(moment.tzinfo, timezone.utc)
+
+
+class ScheduleTests(unittest.TestCase):
+    """The schedule waits for the boundary, retries, and never replays."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.state_path = self.directory / "state.json"
+        self.store = main.RuntimeStateStore(
+            path=self.state_path, state=main.RuntimeState()
+        )
+        main.write_state(self.state_path, self.store.state)
+        # 2026-12-01T10:00:00Z in milliseconds.
+        self.clock = FakeClock(1796119200000)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def client(self, session=None):
+        return main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session if session is not None else FakeTimeSession(self.clock),
+            monotonic=self.clock.monotonic_now,
+            utc_now=self.clock.utc_now,
+            sleep=self.clock.sleep,
+        )
+
+    def scheduler(self, client=None):
+        the_client = client if client is not None else self.client()
+        return main.BinanceTimeScheduler(the_client, self.setup.events), the_client
+
+    # -- the wait ---------------------------------------------------------
+
+    def test_the_wait_ends_at_the_boundary(self):
+        scheduler, client = self.scheduler()
+        current = main.fetch_server_time(client)
+        boundary = scheduler.next_boundary_ms(current)
+        fresh = scheduler.wait_for_boundary(boundary, current)
+        self.assertGreaterEqual(fresh.estimate_ms(client.monotonic()), boundary)
+
+    def test_the_wait_sleeps_until_the_boundary(self):
+        scheduler, client = self.scheduler()
+        current = main.fetch_server_time(client)
+        boundary = scheduler.next_boundary_ms(current)
+        scheduler.wait_for_boundary(boundary, current)
+        self.assertEqual(len(self.clock.slept), 1)
+        self.assertAlmostEqual(self.clock.slept[0], 3600.0, places=3)
+
+    def test_an_early_wake_waits_the_remainder_and_checks_again(self):
+        scheduler, client = self.scheduler()
+        current = main.fetch_server_time(client)
+        boundary = scheduler.next_boundary_ms(current)
+        # The first sleep ends half an hour before the boundary, so the
+        # remainder is waited out and the official time is read again.
+        self.clock.actual_sleeps = [1800.0]
+        fresh = scheduler.wait_for_boundary(boundary, current)
+        self.assertEqual(len(self.clock.slept), 2)
+        self.assertAlmostEqual(self.clock.slept[1], 1800.0, places=3)
+        self.assertGreaterEqual(fresh.estimate_ms(client.monotonic()), boundary)
+
+    def test_a_late_wake_runs_exactly_one_round_without_waiting(self):
+        scheduler, client = self.scheduler()
+        current = main.fetch_server_time(client)
+        boundary = scheduler.next_boundary_ms(current)
+        # The program woke up two hours later, so the boundary has passed.
+        client.sleep(7200.0)
+        self.clock.slept = []
+        fresh = scheduler.wait_for_boundary(boundary, current)
+        self.assertEqual(self.clock.slept, [])
+        self.assertGreaterEqual(fresh.estimate_ms(client.monotonic()), boundary)
+
+    def test_a_slow_round_does_not_shift_the_hourly_schedule(self):
+        scheduler, client = self.scheduler()
+        current = main.fetch_server_time(client)
+        # The round overran the boundary it started in.
+        client.sleep(3700.0)
+        boundary = scheduler.next_boundary_ms(current)
+        self.assertEqual(boundary, 1796126400000)
+
+    def test_a_missed_boundary_is_skipped_and_never_replayed(self):
+        scheduler, client = self.scheduler()
+        current = main.fetch_server_time(client)
+        first = scheduler.next_boundary_ms(current)
+        client.sleep(3600.0)
+        second = scheduler.next_boundary_ms(current)
+        self.assertEqual(second, first + 3600000)
+
+    # -- the startup synchronisation --------------------------------------
+
+    def test_the_startup_read_is_outside_the_counted_round_requests(self):
+        session = FakeTimeSession(self.clock)
+        scheduler, client = self.scheduler(self.client(session))
+        current = scheduler.synchronize()
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(current.server_time_ms, 1796119200000)
+
+    def test_the_startup_read_is_retried_every_sixty_seconds(self):
+        import requests
+
+        session = FakeTimeSession(
+            self.clock,
+            error=requests.exceptions.ConnectionError("network not ready"),
+            failures=2,
+        )
+        scheduler, client = self.scheduler(self.client(session))
+        current = scheduler.synchronize()
+        self.assertEqual(current.server_time_ms, 1796119320000)
+        self.assertEqual(len(self.clock.slept), 2)
+        self.assertEqual(self.clock.slept, [60.0, 60.0])
+        self.assertEqual(len(session.calls), 3)
+
+    def test_the_startup_read_waits_out_a_stored_rate_limit(self):
+        """A rate limit is honoured by the client, not by a delay of its own."""
+
+        class ClockedSession(FakeSession):
+            """Answers the time endpoint with the current clock value."""
+
+            def __init__(self, clock, first):
+                super().__init__([first])
+                self.clock = clock
+
+            def get(self, url, params=None, timeout=None):
+                self.calls.append({"url": url, "params": params, "timeout": timeout})
+                if not self.responses:
+                    return FakeResponse(payload={"serverTime": self.clock.server_ms})
+                answer = self.responses.pop(0)
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+
+        session = ClockedSession(
+            self.clock, FakeResponse(status_code=429, headers={"Retry-After": "30"})
+        )
+        client = self.client(session)
+        scheduler = main.BinanceTimeScheduler(client, self.setup.events)
+        current = scheduler.synchronize()
+        self.assertEqual(current.server_time_ms, 1796119230000)
+        self.assertEqual(len(session.calls), 2)
+        # The client waits out the stored deadline before the next request.
+        self.assertEqual(self.clock.slept, [30.0])
+
+    def test_a_rate_limit_without_a_retry_after_does_not_spin(self):
+        """Without a valid header no delay is invented, but the loop waits."""
+        session = FakeSession(
+            [
+                FakeResponse(status_code=429),
+                FakeResponse(payload={"serverTime": 1796119260000}),
+            ]
+        )
+        client = self.client(session)
+        scheduler = main.BinanceTimeScheduler(client, self.setup.events)
+        current = scheduler.synchronize()
+        self.assertEqual(current.server_time_ms, 1796119260000)
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(self.clock.slept, [60.0])
+
+    def test_the_startup_read_does_not_retry_a_halt(self):
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        client.get = _raise_halt
+        scheduler = main.BinanceTimeScheduler(client, self.setup.events)
+        with self.assertRaises(main.BinanceHalt):
+            scheduler.synchronize()
+        self.assertEqual(self.clock.slept, [])
+
+    # -- the two modes ----------------------------------------------------
+
+    def test_the_one_shot_mode_reads_the_time_immediately(self):
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        original = main.run_round
+        recorded = {}
+
+        def record(context, binance_time):
+            recorded["time"] = binance_time
+            return main.EXIT_CODE_SUCCESS
+
+        main.run_round = record
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        main.run_once(context)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(recorded["time"].server_time_ms, 1796119200000)
+        self.assertEqual(self.clock.slept, [])
+
+    def test_the_one_shot_mode_does_not_wait_for_a_boundary(self):
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        original = main.run_round
+        main.run_round = lambda context, binance_time: main.EXIT_CODE_SUCCESS
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        main.run_once(context)
+        self.assertEqual(self.clock.slept, [])
+
+    def test_the_one_shot_mode_cancels_when_the_time_is_unusable(self):
+        session = FakeTimeSession(self.clock, payload={"serverTime": 0})
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        self.assertEqual(
+            main.run_once(context), main.EXIT_CODE_RUNTIME_FAILURE
+        )
+        self.assertEqual(len(session.calls), 1)
+
+    def test_the_routine_mode_waits_for_the_first_boundary(self):
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=False),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        original = main.run_round
+        rounds = []
+
+        def record(context, binance_time):
+            rounds.append(binance_time)
+            raise RoundLimitReached()
+
+        main.run_round = record
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        with self.assertRaises(RoundLimitReached):
+            main.run_routine(context)
+        self.assertEqual(len(rounds), 1)
+        # One startup read, then the read after the wait to the boundary.
+        self.assertEqual(len(session.calls), 2)
+        self.assertAlmostEqual(self.clock.slept[0], 3600.0, places=3)
+
+    def test_the_routine_mode_continues_after_a_cancelled_round(self):
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=False),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        original = main.run_round
+        rounds = []
+
+        def record(context, binance_time):
+            rounds.append(binance_time)
+            if len(rounds) == 1:
+                return main.EXIT_CODE_RUNTIME_FAILURE
+            raise RoundLimitReached()
+
+        main.run_round = record
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        with self.assertRaises(RoundLimitReached):
+            main.run_routine(context)
+        self.assertEqual(len(rounds), 2)
+
+    def test_the_routine_mode_reads_the_time_again_after_a_failed_wait(self):
+        """A stale time anchor is replaced before the next boundary."""
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=False),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        original = main.run_round
+        original_wait = main.BinanceTimeScheduler.wait_for_boundary
+        waits = []
+
+        def fail_once(self, boundary_ms, current):
+            waits.append(boundary_ms)
+            if len(waits) == 1:
+                raise main.ServerTimeError("server_time_missing")
+            return original_wait(self, boundary_ms, current)
+
+        main.BinanceTimeScheduler.wait_for_boundary = fail_once
+        main.run_round = lambda context, binance_time: (_ for _ in ()).throw(
+            RoundLimitReached()
+        )
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        self.addCleanup(
+            lambda: setattr(main.BinanceTimeScheduler, "wait_for_boundary", original_wait)
+        )
+        with self.assertRaises(RoundLimitReached):
+            main.run_routine(context)
+        self.assertEqual(len(waits), 2)
+
+
+def _raise_rate_limited(endpoint, params=None):
+    raise main.BinanceRateLimited("binance_rate_limited", 30)
+
+
+def _raise_halt(endpoint, params=None):
+    raise main.BinanceHalt("binance_418_halt")
 
 
 if __name__ == "__main__":

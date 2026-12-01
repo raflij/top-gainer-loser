@@ -139,6 +139,41 @@ The stored deadlines are computed from the synchronized UTC clock of the host.
 The report timestamps and the hourly schedule use the official Binance server
 time instead, so the two never depend on each other.
 
+### The official time and the hourly schedule
+
+The program never reads the clock of the computer for a report or for a wait.
+It reads the official Binance time and keeps its own estimate of it.
+
+The time answer must hold `serverTime` as a positive whole number of
+milliseconds. An empty value, a decimal, a text, a zero, a negative number, and
+a missing value are all rejected, and the round is cancelled. There is no
+fallback to the local clock.
+
+The estimate of the current Binance time is the server time of the round plus
+the monotonic time that passed since that answer arrived. The monotonic counter
+never moves backwards, so a change of the time zone or of the clock of the
+computer can neither move a report nor shorten or extend a wait.
+
+The next target is the first UTC hour boundary that lies strictly after the
+current estimate. A moment that sits exactly on a boundary belongs to the hour
+that just ended, so the following hour is chosen. After the wait the official
+time is read again. When that fresh time is still earlier than the target, the
+remainder is waited out and the time is read once more, so a round never starts
+before its boundary. A late wake runs exactly one round: a missed boundary is
+skipped and never replayed as a catch-up report.
+
+The routine mode reads the official time once at startup to find the first
+future boundary. That read sits outside the three counted requests of a round.
+When it fails, the failure is logged and the read is repeated every 60 seconds
+until it succeeds, so a reboot before the network is ready does not leave the
+program idle. A rate limit is not retried early: the stored wait of the client
+is honoured first. The single-shot mode reads the official time immediately
+before its one round and never waits for a boundary.
+
+The time shown on a report is the server time of the round cut to the minute,
+not the boundary that was aimed for, so a manual run and a delay both stay
+visible.
+
 ### The activity log
 
 Every run writes to `logs/market-monitor.log`. The folder is created on first
@@ -231,7 +266,7 @@ records the shutdown.
 
 The program structure, settings validation, the secrets loader, the runtime
 state store, the activity log, the startup sequence, the single-instance lock,
-the exit codes, and the Binance request client described here are in place. The
-monitoring pipeline, the server time and scheduling arithmetic, the Telegram
-delivery, and the deployment runbook are delivered by the remaining scheduled
-work items.
+the exit codes, the Binance request client, and the official server time with
+the hourly schedule described here are in place. The monitoring pipeline, the
+contract list, the market summary, the Telegram delivery, and the deployment
+runbook are delivered by the remaining scheduled work items.

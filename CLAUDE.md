@@ -65,6 +65,27 @@ then measured with `time.monotonic()`. The client takes injectable `session`,
 `monotonic`, `utc_now`, and `sleep` callables so the tests never touch the
 network or the real clock.
 
+## Time and scheduling
+
+The program never reads the wall clock of the computer for a report or a wait.
+`main.BinanceTime` holds the `serverTime` of a round and the monotonic moment
+at which that answer arrived; `estimate_ms()` adds the monotonic time that
+passed since then.
+
+- `main.BinanceResponse.received_monotonic` records when an answer arrived.
+  The client fills it, so the estimate of any later round is anchored there.
+- `main.parse_server_time()` accepts only a positive integer. A bool, a float,
+  a string, zero, a negative number, and a missing value are rejected.
+- `main.next_hour_boundary()` returns the first boundary strictly after the
+  estimate, so a moment exactly on a boundary belongs to the hour that ended.
+- `main.BinanceTimeScheduler` owns the startup read, the boundary wait, and
+  the estimate. `synchronize()` retries every `STARTUP_SYNC_RETRY_SECONDS` and
+  never retries a halt; a rate limit is left to the stored wait of the client.
+- `main.fetch_server_time()` cancels the round when the payload is unusable.
+  Call `client.cancel_round(error)` so no later request of that round is sent.
+- `main.run_round(context, binance_time)` is the single pipeline seam that
+  TASK-015 fills in. Both modes call it unchanged.
+
 ## Startup order
 
 `main.start()` holds the fixed sequence: version guard, settings, secrets,
@@ -73,8 +94,9 @@ request may precede the marker check. `main.main()` wraps it with the signal
 handling and the lock release.
 
 The round pipeline plugs in through the `Runner` seam that `main.main()`
-accepts. `run_once()` and `run_routine()` are placeholders until the pipeline
-work item lands.
+accepts. `run_once()` and `run_routine()` already read the official server
+time; `run_round(context, binance_time)` is the shared pipeline they both call
+and is still a placeholder until the pipeline work item lands.
 
 ## Testing tips
 

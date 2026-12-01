@@ -29,6 +29,10 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - The load usage header is matched with `X-MBX-USED-WEIGHT-<digits><letter>`, for example `X-MBX-USED-WEIGHT-1M`. The bare name `X-MBX-USED-WEIGHT` is never read.
 - A stored HTTP 429 wait is evaluated once per process against the synchronized host UTC clock and is then measured with `time.monotonic()`. The monotonic deadline is kept in `BinanceClient._deadline_monotonic`, so a change of the wall clock cannot shorten or extend the wait.
 - `main.MonitorLogger.redactor` is public so a caller can pass the redactor to `sanitize_exception()`. The private name is gone.
+- The program never reads the wall clock of the computer for a report or a wait. The official Binance time plus the monotonic counter is the only reference. `main.BinanceTime` holds the server time and the monotonic moment at which the answer arrived, and `main.BinanceResponse.received_monotonic` anchors it.
+- `main.next_hour_boundary()` returns the first boundary strictly after an estimate, so a moment exactly on a boundary belongs to the hour that ended. The hourly schedule is owned by `main.BinanceTimeScheduler`; the pipeline never implements it.
+- A retry loop that catches `BinanceError` also catches `BinanceRateLimited` and `BinanceHalt`. Re-raise the halt, and let a rate limit without a valid `Retry-After` fall through to the ordinary retry delay, otherwise the loop spins on the endpoint with no wait.
+- `main.run_round(context, binance_time)` is the shared pipeline seam that both modes call. TASK-015 replaces its body and keeps the signature.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -112,4 +116,24 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Useful context: the 429 and 418 handling happens inside the client because only the client sees the response headers. The pipeline must not re-implement that logic.
   - Useful context: the 418 marker written by the client is the same marker that the startup sequence reads, so a restart after a halt stops with exit code 78 before any request, exactly as the startup order requires.
   - Useful context: the server time endpoint, the exchange information endpoint, and the 24 hour ticker endpoint are still to be fetched by the pipeline. The client already handles the weight usage header for all three.
+---
+
+## 2026-12-01 - TASK-006
+- Implemented the official server time and the UTC scheduling arithmetic: `main.BinanceTime`, `main.parse_server_time()`, `main.fetch_server_time()`, `main.next_hour_boundary()`, `main.boundary_datetime()`, `main.ServerTimeError`, and `main.BinanceTimeScheduler`. The client now records `received_monotonic` on every answer, and `run_once()` and `run_routine()` read the official time through the shared `run_round(context, binance_time)` seam.
+- The server time is accepted only as a positive integer in milliseconds. A bool, a float, a string, zero, a negative number, a missing value, and a payload that is not an object all cancel the round, and the program never falls back to the local clock.
+- The estimate of the Binance time is the server time of the round plus the monotonic time that passed since the answer arrived. The next target is the first hour boundary strictly after that estimate, so a moment exactly on a boundary belongs to the hour that just ended.
+- After the wait the official time is read again. A fresh time that is still earlier than the target means the remainder is waited out and the time is read once more, so a round never starts before its boundary. A late wake runs exactly one round; a missed boundary is skipped and never replayed.
+- The routine mode reads the official time once at startup to find the first future boundary. That read is outside the three counted requests of a round and is repeated every 60 seconds until it succeeds, so a reboot before the network is ready does not leave the program idle. A local halt is not retried; a rate limit is left to the stored wait of the client.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `CLAUDE.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.BinanceTime` holds the `serverTime` and the monotonic moment at which the answer arrived. `estimate_ms(monotonic_now)` adds the elapsed monotonic time, so the estimate never reads the wall clock of the computer.
+  - Patterns discovered: `main.BinanceResponse.received_monotonic` is filled by the client right after the answer arrives, before the body is decoded. Every later round anchors its estimate on that moment, so the freshness check of TASK-010 can use the same mechanism.
+  - Patterns discovered: `main.BinanceTimeScheduler` owns the startup read (`synchronize()`), the boundary arithmetic (`next_boundary_ms()`), and the wait (`wait_for_boundary()`). The pipeline never implements the schedule itself.
+  - Patterns discovered: `main.fetch_server_time()` calls `client.cancel_round(error)` when the payload is unusable, so no later request of that round is sent. The same call is needed for any other unusable answer in the later pipeline tasks.
+  - Gotchas encountered: `next_hour_boundary()` must use a strict comparison. A moment that lies exactly on a boundary belongs to the hour that just ended, so the next boundary is the following one.
+  - Gotchas encountered: a startup retry loop that catches every `BinanceError` also catches `BinanceRateLimited` and `BinanceHalt`. The halt must be re-raised, and a rate limit without a valid `Retry-After` must fall through to the ordinary retry delay, otherwise the loop spins on the endpoint with no wait.
+  - Gotchas encountered: `time.monotonic()` is not a clock in the sense of a duration that can be compared with a timestamp. The wait is computed as a duration and handed to the injected `sleep`, and the fresh server time is read again afterwards to correct a sleep that ended early.
+  - Gotchas encountered: the fake session in the tests must answer the time endpoint from the clock. A session that returns a fixed payload makes the estimate and the boundary arithmetic untestable.
+  - Useful context: `main.run_round(context, binance_time)` is the shared pipeline seam. TASK-015 replaces its body with the real pipeline and keeps the signature, because both modes already call it with the official time of their round.
+  - Useful context: the exit codes of the two modes are still owned by TASK-015. `run_once()` returns the code of the round, and the routine loop keeps running after a cancelled round.
 ---
