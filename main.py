@@ -2043,13 +2043,18 @@ INDONESIAN_MONTH_NAMES = (
     "Desember",
 )
 
-REPORT_TITLE = "LAPORAN PASAR FUTURES BINANCE"
-REPORT_STRONGEST_HEADING = "%d TERKUAT" % TOP_N
-REPORT_WEAKEST_HEADING = "%d TERLEMAH" % BOTTOM_N
+REPORT_TITLE = "📊 LAPORAN PASAR FUTURES BINANCE"
+REPORT_STRONGEST_HEADING = "🚀 %d TERKUAT" % TOP_N
+REPORT_WEAKEST_HEADING = "📉 %d TERLEMAH" % BOTTOM_N
 REPORT_NOTE = (
-    "Catatan: Peringkat menggambarkan perubahan harga 24 jam, bukan prediksi "
+    "ℹ️ Catatan: Peringkat menggambarkan perubahan harga 24 jam, bukan prediksi "
     "arah harga berikutnya."
 )
+# The marker shown on every ranked contract line. The up/down glyph is chosen
+# by the sign of the change, so a reader sees the direction at a glance while
+# the value still carries its explicit numeric sign.
+REPORT_LINE_MARKER_UP = "▲"
+REPORT_LINE_MARKER_DOWN = "▼"
 
 # The display scale of a price is the number of decimals of the normalized
 # tick size. A price is never rounded to more places than the exchange allows.
@@ -2156,7 +2161,13 @@ def format_quote_volume(value: Decimal) -> str:
 
 def format_report_line(position: int, candidate: RankingCandidate) -> str:
     """Render one ranked contract as a line of the report."""
-    return "%d. %s | %s | Harga: %s USDT | Volume 24J: %s USDT" % (
+    marker = (
+        REPORT_LINE_MARKER_UP
+        if candidate.price_change_percent >= 0
+        else REPORT_LINE_MARKER_DOWN
+    )
+    return "%s %d. %s | %s | Harga: %s USDT | Volume 24J: %s USDT" % (
+        marker,
         position,
         candidate.symbol,
         format_percentage(candidate.price_change_percent),

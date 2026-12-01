@@ -7,5 +7,5 @@
   "retry_delays_seconds": [5, 10, 20],
   "max_data_age_minutes": 5,
   "log_retention_files": 7,
-  "excluded_assets": []
+  "excluded_assets": ["USDC", "STABLE"]
 }

@@ -4644,15 +4644,15 @@ class ReportBuilderTests(unittest.TestCase):
             datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
         )
         lines = message.split("\n")
-        self.assertEqual(lines[0], "LAPORAN PASAR FUTURES BINANCE")
+        self.assertEqual(lines[0], "📊 LAPORAN PASAR FUTURES BINANCE")
         self.assertEqual(lines[1], "01 Desember 2026 | 00:00 UTC")
         self.assertEqual(lines[2], "")
-        self.assertEqual(lines[3], "5 TERKUAT")
-        self.assertEqual(lines[10], "5 TERLEMAH")
+        self.assertEqual(lines[3], "🚀 5 TERKUAT")
+        self.assertEqual(lines[10], "📉 5 TERLEMAH")
         self.assertEqual(
             lines[-1],
-            "Catatan: Peringkat menggambarkan perubahan harga 24 jam, bukan "
-            "prediksi arah harga berikutnya.",
+            "ℹ️ Catatan: Peringkat menggambarkan perubahan harga 24 jam, "
+            "bukan prediksi arah harga berikutnya.",
         )
 
     def test_the_report_displays_all_ten_contracts(self):
@@ -4680,7 +4680,7 @@ class ReportBuilderTests(unittest.TestCase):
             datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
         )
         self.assertIn(
-            "1. BTCUSDT | +2.3% | Harga: 64000.120 USDT | "
+            "▲ 1. BTCUSDT | +2.3% | Harga: 64000.120 USDT | "
             "Volume 24J: 123,456,789.12 USDT",
             message,
         )
