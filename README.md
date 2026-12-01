@@ -100,6 +100,29 @@ weakest contracts, the minimum number of ranked pairs, the maximum Telegram
 message length, the forward clock tolerance, and the startup resynchronisation
 interval are fixed program constants.
 
+### The activity log
+
+Every run writes to `logs/market-monitor.log`. The folder is created on first
+use. The active file is replaced at midnight UTC, and at most six rotated
+archives are kept beside it, so the folder never holds more than seven files.
+
+Each line carries its own timestamp in UTC, followed by the severity, the
+logger name, and the event. The log records the start and the end of a check,
+the number of contracts that passed the eligibility filter, the number that
+passed the numeric filters, the ten ranked contracts, the outcome of every
+Telegram delivery attempt, the reason a round was cancelled, the timing and
+status of each Binance request with the rate-limit usage header when Binance
+sends one, and a sanitized description of every failure.
+
+Secrets never reach the log. The Telegram bot token, any request address of
+the shape `bot<digits>:<token>`, and the delivery destination are masked by a
+filter that is attached to every handler, including the one that prints to the
+screen. The delivery destination is shown only as its last four characters.
+Errors raised by the HTTP client are reduced to their class and a masked
+message before they are written, because a Telegram request address carries the
+bot token. The HTTP client loggers are held at warning level and their debug
+records are refused outright, so no request address can be printed.
+
 ### The exclusion list is a gate
 
 `excluded_assets` must be a non-empty list of unique, uppercase asset codes.
@@ -126,6 +149,6 @@ review itself is the owner's decision.
 ## Project status
 
 The program structure, settings validation, the secrets loader, the runtime
-state store, and the runtime prerequisites described here are in place. The
-monitoring pipeline, Telegram delivery, and deployment runbook are delivered by
-the remaining scheduled work items.
+state store, the activity log, and the runtime prerequisites described here
+are in place. The monitoring pipeline, Telegram delivery, and deployment
+runbook are delivered by the remaining scheduled work items.

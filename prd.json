@@ -54,7 +54,7 @@
         "Unit tests assert UTC line timestamps, midnight UTC rotation, the seven-file retention cap, and masking of a simulated token in a log message, an exception message, a urllib3 DEBUG-style record, and a request URL; tests pass."
       ],
       "priority": 3,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-015 and the secret-masking rules of US-016; moved early because every later task logs."
     },
     {

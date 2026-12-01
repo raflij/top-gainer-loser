@@ -16,6 +16,9 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - Runtime configuration files follow one shape: a frozen dataclass produced only by a `load_*()` function that raises `ConfigurationError` for anything invalid. `main.Settings`, `main.Secrets`, and `main.RuntimeState` are all built this way, so downstream tasks can rely on validated, typed values.
 - Timestamps in `state.json` are always timezone-aware UTC. `parse_utc_timestamp()` rejects naive and non-UTC values and `format_utc_timestamp()` rejects naive datetimes too, so a naive local timestamp can never enter or leave the state file.
 - The state file is replaced atomically through `tempfile.mkstemp()` in the same directory plus `os.replace()`. Write permission on the project directory is therefore required, not only on the state file.
+- The activity log is a single `logging` setup in `main.py`: `configure_logging()` builds the handlers, `MonitorLogger` (returned as `LoggingSetup.events`) owns the event vocabulary, and `SecretRedactor` masks the Telegram token and chat id. Later tasks must log through `setup.events`, never through a raw `logging.getLogger(...)` call, so the redaction filter always applies.
+- `sanitize_exception()` reduces any exception to its class plus a masked message before it is logged. Never log a `requests` exception directly; a Telegram request URL carries the bot token.
+- The `SecretRedactionFilter` renders the record message itself and clears `record.args`, so a masked value can never be reintroduced by a later format step.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -43,4 +46,21 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Useful context: `main.write_state()` validates the document before it writes and removes the temporary file in a `finally` block, so a failed replacement leaves both the old file and the directory untouched.
   - Useful context: TASK-005 and TASK-006 will set and clear `binance_418_halt`, `blocked_at_utc`, `blocked_until_utc`, and `next_fetch_not_before_utc`. They must build a new `RuntimeState` and call `write_state()`; never edit the JSON document directly.
   - The runtime `secrets.json` and `state.json` are ignored by git and are not present in the repository, so `main.main()` currently exits with code 2 at the secrets step on a fresh clone.
+---
+
+## 2026-12-01 - TASK-003
+- Implemented the activity log: `main.SecretRedactor` (token, `bot<digits>:<token>` URL pattern, chat id), `main.SecretRedactionFilter`, `main.HttpLibraryDebugFilter`, `main.UtcLogFormatter`, `main.MonitorLogger`, `main.configure_logging()`, and `main.sanitize_exception()`. The log folder is created on first use; the file rotates at midnight UTC and keeps `log_retention_files - 1` archives.
+- `configure_logging()` is called by `main.main()` after the settings, secrets, and state checks pass, so the startup facts are recorded before the pipeline runs.
+- `MonitorLogger` exposes one method per documented fact: `check_started`, `check_finished`, `eligible_pair_count`, `filtered_pair_count`, `ranked_results`, `send_outcome`, `cancellation`, `binance_request` (records the usage header name and value when Binance sends one), `error`, and `info`. No method accepts a request or response body, so those can never reach a log file.
+- The HTTP client loggers (`urllib3`, `requests`, `requests.packages.urllib3`) are pinned to warning level and their debug records are refused by a handler filter even if another part of the program lowers the level again.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `configure_logging(settings, secrets, log_directory, console)` returns a `LoggingSetup` holding the redactor, the plain logger, the file handler, and the `MonitorLogger` in `events`. Downstream tasks take `setup.events` and call the event methods.
+  - Patterns discovered: `SecretRedactionFilter.filter()` calls `record.getMessage()` and then clears `record.args`. Rendering first and clearing the arguments afterwards prevents a masked value from being formatted again by a later handler or formatter.
+  - Gotchas encountered: `logging.Formatter.converter = time.gmtime` is what makes the line timestamps UTC. `utc=True` on the rotation handler only controls when the file is rotated and does not change the stamp inside a line.
+  - Gotchas encountered: `TimedRotatingFileHandler.backupCount` counts the archives only. With `log_retention_files=7` the value is `6`, so the folder holds the active file plus six archives.
+  - Gotchas encountered: `getFilesToDelete()` only recognises archives whose suffix matches the handler pattern, so the archive names in the tests use the default `%Y-%m-%d` suffix.
+  - Gotchas encountered: a manual `handler.doRollover()` in a test uses the current date for the new archive name, so the tests create their archives with dates that are not today.
+  - Useful context: `main._ACTIVE_REDACTOR` is the module-level fallback used by `sanitize_exception()` when a caller passes no redactor. Every later task that logs an exception should pass `setup.redactor` explicitly.
+  - Useful context: the console handler writes to stderr, so the log output never mixes into the standard output of the program.
 ---

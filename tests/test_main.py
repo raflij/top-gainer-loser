@@ -5,9 +5,11 @@ Binance or Telegram.
 """
 
 import json
+import logging
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -663,6 +665,250 @@ class RepositoryFileTests(unittest.TestCase):
         self.assertIsNone(state_example["blocked_at_utc"])
         self.assertIsNone(state_example["blocked_until_utc"])
         self.assertEqual(state_example["manual_recovery_note"], "")
+
+
+class LoggingTests(unittest.TestCase):
+    """The log folder keeps UTC lines, a bounded file count, and no secrets."""
+
+    BOT_TOKEN = "123456789:AAH0aVeryLongTokenValue_0123456789"
+    CHAT_ID = "-1001234567890"
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token=self.BOT_TOKEN, telegram_chat_id=self.CHAT_ID
+        )
+        self.log_directory = self.directory / "logs"
+
+    def tearDown(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        for name in main._HTTP_LIBRARY_LOGGERS:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+        main._ACTIVE_REDACTOR = None
+
+    def configure(self, console=False):
+        return main.configure_logging(
+            self.settings, self.secrets, self.log_directory, console=console
+        )
+
+    def log_files(self):
+        return sorted(path.name for path in self.log_directory.iterdir())
+
+    def read_log(self):
+        return (self.log_directory / main.LOG_FILE_NAME).read_text(encoding="utf-8")
+
+    def test_log_directory_is_created_when_missing(self):
+        self.assertFalse(self.log_directory.exists())
+        self.configure()
+        self.assertTrue(self.log_directory.is_dir())
+
+    def test_handler_rotates_at_midnight_in_utc(self):
+        setup = self.configure()
+        self.assertEqual(setup.file_handler.when, "MIDNIGHT")
+        self.assertTrue(setup.file_handler.utc)
+
+    def test_backup_count_keeps_the_file_count_within_the_limit(self):
+        setup = self.configure()
+        self.assertEqual(setup.file_handler.backupCount, 6)
+
+    def test_backup_count_follows_the_retention_setting(self):
+        settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=1,
+            excluded_assets=("USDC",),
+        )
+        setup = main.configure_logging(
+            settings, self.secrets, self.log_directory, console=False
+        )
+        self.assertEqual(setup.file_handler.backupCount, 0)
+
+    def test_line_timestamps_are_utc(self):
+        setup = self.configure()
+        setup.events.info("utc check")
+        for line in self.read_log().splitlines():
+            self.assertIn(" UTC | ", line)
+
+    def test_line_timestamp_matches_the_utc_wall_clock(self):
+        setup = self.configure()
+        before = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        setup.events.info("utc check")
+        after = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        line = self.read_log().splitlines()[0]
+        stamp = line.split(" UTC | ")[0]
+        self.assertIn(stamp, (before, after))
+
+    def test_formatter_converter_is_gmtime(self):
+        setup = self.configure()
+        self.assertEqual(setup.file_handler.formatter.converter, time.gmtime)
+
+    def test_rotation_at_midnight_utc_keeps_at_most_seven_files(self):
+        setup = self.configure()
+        handler = setup.file_handler
+        base = self.log_directory / main.LOG_FILE_NAME
+        for day in range(20, 28):
+            archive = self.log_directory / ("%s.2026-11-%02d" % (main.LOG_FILE_NAME, day))
+            archive.write_text("archive\n", encoding="utf-8")
+        handler.doRollover()
+        self.assertLessEqual(len(self.log_files()), 7)
+        self.assertTrue(base.exists())
+
+    def test_rotation_removes_the_oldest_archive_first(self):
+        setup = self.configure()
+        handler = setup.file_handler
+        for day in range(20, 28):
+            (self.log_directory / ("%s.2026-11-%02d" % (main.LOG_FILE_NAME, day))).write_text(
+                "archive\n", encoding="utf-8"
+            )
+        handler.doRollover()
+        remaining = self.log_files()
+        self.assertNotIn("%s.2026-11-20" % main.LOG_FILE_NAME, remaining)
+        self.assertIn("%s.2026-11-27" % main.LOG_FILE_NAME, remaining)
+
+    def test_token_is_masked_in_a_log_message(self):
+        setup = self.configure()
+        setup.events.info("sending to bot %s now" % self.BOT_TOKEN)
+        content = self.read_log()
+        self.assertNotIn(self.BOT_TOKEN, content)
+        self.assertNotIn("AAH0aVeryLongTokenValue", content)
+
+    def test_token_url_pattern_is_masked(self):
+        setup = self.configure()
+        setup.events.info("url https://api.telegram.org/bot%s/sendMessage" % self.BOT_TOKEN)
+        content = self.read_log()
+        self.assertNotIn(self.BOT_TOKEN, content)
+        self.assertIn("[REDACTED_TOKEN]", content)
+
+    def test_bare_token_url_pattern_without_the_configured_token_is_masked(self):
+        setup = self.configure()
+        setup.events.info("url https://api.telegram.org/bot999999:OtherTokenValue/sendMessage")
+        content = self.read_log()
+        self.assertNotIn("OtherTokenValue", content)
+
+    def test_chat_id_is_masked_except_its_last_four_characters(self):
+        setup = self.configure()
+        setup.events.info("chat %s" % self.CHAT_ID)
+        content = self.read_log()
+        self.assertNotIn(self.CHAT_ID, content)
+        self.assertIn(self.CHAT_ID[-4:], content)
+
+    def test_exception_message_is_masked(self):
+        setup = self.configure()
+        error = RuntimeError("failed for %s" % self.BOT_TOKEN)
+        setup.events.error("telegram", error)
+        content = self.read_log()
+        self.assertNotIn(self.BOT_TOKEN, content)
+        self.assertIn("RuntimeError", content)
+
+    def test_sanitize_exception_returns_class_and_masked_message(self):
+        redactor = main.SecretRedactor(self.BOT_TOKEN, self.CHAT_ID)
+        error = RuntimeError("boom %s" % self.BOT_TOKEN)
+        text = main.sanitize_exception(error, redactor)
+        self.assertTrue(text.startswith("RuntimeError"))
+        self.assertNotIn(self.BOT_TOKEN, text)
+
+    def test_urllib3_debug_record_is_dropped(self):
+        setup = self.configure()
+        urllib3_logger = logging.getLogger("urllib3.connectionpool")
+        urllib3_logger.setLevel(logging.DEBUG)
+        urllib3_logger.debug("GET https://api.telegram.org/bot%s/sendMessage" % self.BOT_TOKEN)
+        content = self.read_log()
+        self.assertNotIn("AAH0aVeryLongTokenValue", content)
+        self.assertNotIn("urllib3.connectionpool", content)
+
+    def test_requests_debug_record_is_dropped(self):
+        setup = self.configure()
+        requests_logger = logging.getLogger("requests.packages.urllib3")
+        requests_logger.setLevel(logging.DEBUG)
+        requests_logger.debug("GET https://api.telegram.org/bot%s/sendMessage" % self.BOT_TOKEN)
+        self.assertNotIn("AAH0aVeryLongTokenValue", self.read_log())
+
+    def test_http_library_loggers_are_held_at_warning(self):
+        self.configure()
+        for name in ("urllib3", "requests"):
+            self.assertGreaterEqual(logging.getLogger(name).level, logging.WARNING)
+
+    def test_console_handler_carries_the_redaction_filter(self):
+        setup = self.configure(console=True)
+        console_handlers = [
+            handler
+            for handler in logging.getLogger().handlers
+            if isinstance(handler, logging.StreamHandler)
+            and not hasattr(handler, "baseFilename")
+        ]
+        self.assertTrue(console_handlers)
+        for handler in console_handlers:
+            self.assertTrue(
+                any(isinstance(f, main.SecretRedactionFilter) for f in handler.filters)
+            )
+
+    def test_every_handler_carries_the_redaction_filter(self):
+        setup = self.configure(console=True)
+        for handler in logging.getLogger().handlers:
+            if getattr(handler, "binance_monitor_handler", False):
+                self.assertTrue(
+                    any(isinstance(f, main.SecretRedactionFilter) for f in handler.filters)
+                )
+
+    def test_events_cover_the_required_facts(self):
+        setup = self.configure()
+        setup.events.check_started("routine", "2026-12-01 00:00")
+        setup.events.check_finished("completed", 1.5)
+        setup.events.eligible_pair_count(300)
+        setup.events.filtered_pair_count(120)
+        setup.events.ranked_results(
+            [{"symbol": "BTCUSDT", "change": "+1.0%", "price": "1.00", "volume": "1.00"}]
+        )
+        setup.events.send_outcome("DELIVERED")
+        setup.events.cancellation("exchange_info_invalid")
+        setup.events.binance_request(
+            "/fapi/v1/time", "200", 12.0, "X-MBX-USED-WEIGHT-1M", "3"
+        )
+        setup.events.error("binance", RuntimeError("boom"))
+        content = self.read_log()
+        for fragment in (
+            "check started",
+            "check finished",
+            "eligible pairs",
+            "filtered pairs",
+            "ranked result",
+            "telegram outcome",
+            "round cancelled",
+            "binance request",
+            "X-MBX-USED-WEIGHT-1M",
+            "error",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, content)
+
+    def test_request_body_is_never_accepted_by_the_event_logger(self):
+        import inspect
+
+        signature = inspect.signature(main.MonitorLogger.binance_request)
+        self.assertNotIn("body", signature.parameters)
+        self.assertNotIn("payload", signature.parameters)
 
 
 if __name__ == "__main__":

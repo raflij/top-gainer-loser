@@ -10,9 +10,13 @@ No Binance account API key, no trading, and no market data storage are used.
 """
 
 import json
+import logging
+import logging.handlers
 import os
+import re
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -514,6 +518,302 @@ def write_state(path: Path, state: RuntimeState) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+LOGGER_NAME = "binance_market_monitor"
+LOG_FILE_NAME = "market-monitor.log"
+LOG_FORMAT = "%(asctime)s UTC | %(levelname)s | %(name)s | %(message)s"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# A Telegram request address always carries the bot token as bot<digits>:<token>.
+_TOKEN_URL_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_\-]+")
+
+# The HTTP libraries may log request addresses at DEBUG level. They are never
+# allowed to emit records below WARNING.
+_HTTP_LIBRARY_LOGGERS = ("urllib3", "requests", "requests.packages.urllib3")
+
+
+@dataclass(frozen=True)
+class SecretRedactor:
+    """Masks the Telegram credentials in every text that reaches a handler."""
+
+    telegram_bot_token: str
+    telegram_chat_id: str
+
+    def redact(self, text: str) -> str:
+        """Return the text with the token and the chat id masked."""
+        if not text:
+            return text
+        token = self.telegram_bot_token
+        if token:
+            text = _TOKEN_URL_PATTERN.sub("bot[REDACTED_TOKEN]", text)
+            text = text.replace(token, "[REDACTED_TOKEN]")
+        chat_id = self.telegram_chat_id
+        if chat_id:
+            if len(chat_id) > 4:
+                text = text.replace(chat_id, "***" + chat_id[-4:])
+            else:
+                text = text.replace(chat_id, "[REDACTED_CHAT_ID]")
+        return text
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Masks the Telegram credentials in every record that reaches a handler."""
+
+    def __init__(self, redactor: SecretRedactor) -> None:
+        super().__init__()
+        self.redactor = redactor
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # pragma: no cover - a broken format string
+            message = str(record.msg)
+        record.msg = self.redactor.redact(message)
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = self.redactor.redact(
+                logging.Formatter().formatException(record.exc_info)
+            )
+        elif record.exc_text:
+            record.exc_text = self.redactor.redact(record.exc_text)
+        return True
+
+
+class HttpLibraryDebugFilter(logging.Filter):
+    """Drops debug records of the HTTP client libraries.
+
+    The HTTP libraries can print the request address at debug level, and the
+    Telegram request address carries the bot token. These records are refused
+    even when a logger level is changed by other code.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno <= logging.DEBUG and _is_http_library_logger(record.name):
+            return False
+        return True
+
+
+class UtcLogFormatter(logging.Formatter):
+    """Renders every line with an explicit UTC timestamp and masked secrets."""
+
+    def __init__(self, redactor: SecretRedactor) -> None:
+        super().__init__(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
+        self.converter = time.gmtime
+        self.redactor = redactor
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self.redactor.redact(super().format(record))
+
+
+def _is_http_library_logger(logger_name: str) -> bool:
+    """Report whether the logger belongs to the HTTP client libraries."""
+    return any(
+        logger_name == name or logger_name.startswith(name + ".")
+        for name in _HTTP_LIBRARY_LOGGERS
+    )
+
+
+# The active redactor is used by sanitize_exception() so that an error is safe
+# to log even when the caller holds no reference to the logging setup.
+_ACTIVE_REDACTOR: Optional[SecretRedactor] = None
+
+
+def sanitize_exception(
+    exception: BaseException, redactor: Optional[SecretRedactor] = None
+) -> str:
+    """Return a safe description of an exception: its class and a masked message.
+
+    Exception messages from the HTTP client can contain the request address,
+    which carries the Telegram bot token, so the message is masked before it
+    is written to a log.
+    """
+    message = " ".join(str(exception).split())
+    active = redactor if redactor is not None else _ACTIVE_REDACTOR
+    if active is not None:
+        message = active.redact(message)
+    return "%s: %s" % (type(exception).__name__, message)
+
+
+@dataclass(frozen=True)
+class LoggingSetup:
+    """The handlers and the redactor that the rest of the program uses."""
+
+    redactor: SecretRedactor
+    logger: logging.Logger
+    file_handler: logging.handlers.TimedRotatingFileHandler
+    events: "MonitorLogger"
+
+
+class MonitorLogger:
+    """Writes the program events in one fixed vocabulary.
+
+    Every method renders a plain text line that carries only operational
+    facts. Request bodies, response bodies, and full request addresses are
+    never accepted here, so they cannot reach a log file.
+    """
+
+    def __init__(self, logger: logging.Logger, redactor: SecretRedactor) -> None:
+        self._logger = logger
+        self._redactor = redactor
+
+    def _write(self, level: int, event: str, detail: str = "") -> None:
+        message = event if not detail else "%s | %s" % (event, detail)
+        self._logger.log(level, self._redactor.redact(message))
+
+    def check_started(self, mode: str, reference_time_utc: Optional[str] = None) -> None:
+        """Record the start of a monitoring round."""
+        detail = "mode=%s" % mode
+        if reference_time_utc:
+            detail += " reference=%s" % reference_time_utc
+        self._write(logging.INFO, "check started", detail)
+
+    def check_finished(self, outcome: str, elapsed_seconds: float) -> None:
+        """Record the end of a monitoring round."""
+        self._write(
+            logging.INFO,
+            "check finished",
+            "outcome=%s elapsed=%.3fs" % (outcome, elapsed_seconds),
+        )
+
+    def eligible_pair_count(self, count: int) -> None:
+        """Record how many contracts passed the eligibility filter."""
+        self._write(logging.INFO, "eligible pairs", "count=%d" % count)
+
+    def filtered_pair_count(self, count: int) -> None:
+        """Record how many contracts remained after the numeric filters."""
+        self._write(logging.INFO, "filtered pairs", "count=%d" % count)
+
+    def ranked_results(self, entries: Sequence[Dict[str, str]]) -> None:
+        """Record the ranked contracts.
+
+        Every entry carries the symbol and the already formatted change,
+        price, and volume. Raw request or response text is never accepted.
+        """
+        for position, entry in enumerate(entries, start=1):
+            self._write(
+                logging.INFO,
+                "ranked result",
+                "position=%d symbol=%s change=%s price=%s volume=%s"
+                % (
+                    position,
+                    entry.get("symbol", ""),
+                    entry.get("change", ""),
+                    entry.get("price", ""),
+                    entry.get("volume", ""),
+                ),
+            )
+
+    def send_outcome(self, outcome: str, detail: str = "") -> None:
+        """Record the outcome of a Telegram delivery attempt."""
+        self._write(logging.INFO, "telegram outcome", "result=%s %s" % (outcome, detail))
+
+    def cancellation(self, reason: str, detail: str = "") -> None:
+        """Record why a round was cancelled."""
+        self._write(logging.WARNING, "round cancelled", "reason=%s %s" % (reason, detail))
+
+    def binance_request(
+        self,
+        endpoint: str,
+        status: str,
+        duration_ms: float,
+        usage_header: Optional[str] = None,
+        usage_value: Optional[str] = None,
+    ) -> None:
+        """Record the timing, the status, and the weight usage of a request."""
+        detail = "endpoint=%s status=%s duration=%.0fms" % (endpoint, status, duration_ms)
+        if usage_header and usage_value:
+            detail += " usage_header=%s usage_value=%s" % (usage_header, usage_value)
+        self._write(logging.INFO, "binance request", detail)
+
+    def error(self, context: str, exception: BaseException) -> None:
+        """Record a failure with a safe description of the exception."""
+        self._write(
+            logging.ERROR,
+            "error",
+            "context=%s reason=%s" % (context, sanitize_exception(exception, self._redactor)),
+        )
+
+    def info(self, event: str, detail: str = "") -> None:
+        """Record an operational note that has no dedicated event."""
+        self._write(logging.INFO, event, detail)
+
+
+def configure_logging(
+    settings: Settings,
+    secrets: Secrets,
+    log_directory: Optional[Path] = None,
+    console: bool = True,
+) -> LoggingSetup:
+    """Install the program handlers and return the logging setup.
+
+    The log folder is created when it is missing. The active log file rotates
+    at midnight UTC and keeps at most log_retention_files - 1 archives, so the
+    folder never holds more than log_retention_files files. Every handler
+    carries the redaction filter, and the HTTP client loggers are held at
+    WARNING so that no request address is ever logged at DEBUG level.
+    """
+    global _ACTIVE_REDACTOR
+
+    directory = LOG_DIRECTORY if log_directory is None else Path(log_directory)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    redactor = SecretRedactor(
+        telegram_bot_token=secrets.telegram_bot_token,
+        telegram_chat_id=secrets.telegram_chat_id,
+    )
+    _ACTIVE_REDACTOR = redactor
+
+    formatter = UtcLogFormatter(redactor)
+    redaction_filter = SecretRedactionFilter(redactor)
+    debug_filter = HttpLibraryDebugFilter()
+
+    file_handler = logging.handlers.TimedRotatingFileHandler(
+        filename=str(directory / LOG_FILE_NAME),
+        when="midnight",
+        utc=True,
+        backupCount=settings.log_retention_files - 1,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    file_handler.addFilter(redaction_filter)
+    file_handler.addFilter(debug_filter)
+    handlers: List[logging.Handler] = [file_handler]
+
+    if console:
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setFormatter(formatter)
+        console_handler.addFilter(redaction_filter)
+        console_handler.addFilter(debug_filter)
+        handlers.append(console_handler)
+
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        if getattr(handler, "binance_monitor_handler", False):
+            root_logger.removeHandler(handler)
+            handler.close()
+    for handler in handlers:
+        handler.binance_monitor_handler = True  # type: ignore[attr-defined]
+        root_logger.addHandler(handler)
+    root_logger.setLevel(logging.INFO)
+
+    for name in _HTTP_LIBRARY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.setLevel(logging.INFO)
+    logger.propagate = True
+
+    return LoggingSetup(
+        redactor=redactor,
+        logger=logger,
+        file_handler=file_handler,
+        events=MonitorLogger(logger, redactor),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Runtime prerequisites
 # ---------------------------------------------------------------------------
 
@@ -580,7 +880,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_CODE_INVALID_CONFIGURATION
 
     try:
-        load_default_secrets()
+        secrets = load_default_secrets()
     except ConfigurationError as exc:
         print("secrets error: %s" % exc, file=sys.stderr)
         return EXIT_CODE_INVALID_CONFIGURATION
@@ -590,6 +890,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ConfigurationError as exc:
         print("state error: %s" % exc, file=sys.stderr)
         return EXIT_CODE_INVALID_CONFIGURATION
+
+    logging_setup = configure_logging(settings, secrets)
+    logging_setup.events.info(
+        "startup validated",
+        "mode=%s excluded_assets=%d log_retention_files=%d"
+        % (
+            "--once" if options.once else "routine",
+            len(settings.excluded_assets),
+            settings.log_retention_files,
+        ),
+    )
 
     print(
         "Configuration validated. The monitoring pipeline is not implemented yet "
