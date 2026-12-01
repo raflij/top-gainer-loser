@@ -44,11 +44,19 @@ and is not a prediction of future price direction.
 
 Four items exist only on a running installation and are never distributed or
 committed: the Telegram secrets file, the runtime state file, the activity log
-folder, and the single-instance lock file.
+folder, and the single-instance lock file. On a fresh installation the owner
+creates the first two by copying the example files and then fills in the real
+values:
+
+| Runtime file | Created from | Owner action |
+| --- | --- | --- |
+| `secrets.json` | `secrets.example.json` | Replace both placeholders with the real Telegram token and delivery destination. |
+| `state.json` | `state.example.json` | Copy once. The program rejects a missing or invalid state file rather than recreating it. |
 
 The service account needs write permission on the project folder itself, not
-only on the state file, because state is replaced atomically through a
-temporary file created in the same folder.
+only on the state file, because the state file is replaced atomically through a
+temporary file created in the same folder, and because the single-instance lock
+file and the activity log folder are created there too.
 
 ## Configuration reference
 
@@ -66,6 +74,26 @@ incomplete, or empty file stops the program before any Binance request.
 | `max_data_age_minutes` | `5` | Freshness limit for the market summary. |
 | `log_retention_files` | `7` | One active log file plus six archives. |
 | `excluded_assets` | empty list | Base assets excluded from the ranking. |
+
+### The runtime state file
+
+`state.json` carries the control state that has to survive a restart and holds
+no market data:
+
+| Field | Meaning |
+| --- | --- |
+| `binance_418_halt` | Local stop flag set when Binance answers with HTTP 418. |
+| `next_fetch_not_before_utc` | Earliest moment a further Binance request may be sent, taken from a HTTP 429 answer. |
+| `blocked_at_utc` | Moment the HTTP 418 answer was received. |
+| `blocked_until_utc` | Estimated end of the Binance block, when the answer carried a valid `Retry-After`. |
+| `manual_recovery_note` | Record of the recovery action approved by the owner. |
+
+Every change to that file is written atomically: a temporary file in the same
+folder is flushed and then moved over the state file, so an interrupted write
+never leaves half a document behind and an invalid state never overwrites the
+previous valid one. A missing, unreadable, or invalid state file stops the
+program with exit code 2 before any Binance request; the program never
+recreates the state on its own.
 
 Some values are deliberately not configurable: the number of strongest and
 weakest contracts, the minimum number of ranked pairs, the maximum Telegram
@@ -97,6 +125,7 @@ review itself is the owner's decision.
 
 ## Project status
 
-The program structure, settings validation, and runtime prerequisites described
-here are in place. The monitoring pipeline, Telegram delivery, and deployment
-runbook are delivered by the remaining scheduled work items.
+The program structure, settings validation, the secrets loader, the runtime
+state store, and the runtime prerequisites described here are in place. The
+monitoring pipeline, Telegram delivery, and deployment runbook are delivered by
+the remaining scheduled work items.

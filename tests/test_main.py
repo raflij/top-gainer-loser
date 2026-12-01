@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -293,9 +294,273 @@ class PathResolutionTests(unittest.TestCase):
             os.chdir(original)
 
 
+class SecretsLoaderTests(unittest.TestCase):
+    """The secrets loader accepts only a complete, real credentials file."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = self._directory.name
+        self.addCleanup(self._directory.cleanup)
+
+    def write_secrets(self, document):
+        path = Path(self.directory) / "secrets.json"
+        if isinstance(document, str):
+            path.write_text(document, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def valid_document(self):
+        return {
+            "telegram_bot_token": "123456789:AAH0aVeryLongTokenValue_0123456789",
+            "telegram_chat_id": "-1001234567890",
+        }
+
+    def test_valid_secrets_are_loaded(self):
+        secrets = main.load_secrets(self.write_secrets(self.valid_document()))
+        self.assertEqual(
+            secrets.telegram_bot_token, "123456789:AAH0aVeryLongTokenValue_0123456789"
+        )
+        self.assertEqual(secrets.telegram_chat_id, "-1001234567890")
+
+    def test_missing_file_is_rejected(self):
+        with self.assertRaises(main.ConfigurationError):
+            main.load_secrets(Path(self.directory) / "absent.json")
+
+    def test_malformed_json_is_rejected(self):
+        with self.assertRaises(main.ConfigurationError):
+            main.load_secrets(self.write_secrets("{not json"))
+
+    def test_non_object_root_is_rejected(self):
+        with self.assertRaises(main.ConfigurationError):
+            main.load_secrets(self.write_secrets(["token"]))
+
+    def test_missing_key_is_rejected(self):
+        document = self.valid_document()
+        del document["telegram_chat_id"]
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_secrets(self.write_secrets(document))
+        self.assertIn("telegram_chat_id", str(caught.exception))
+
+    def test_non_string_value_is_rejected(self):
+        document = self.valid_document()
+        document["telegram_chat_id"] = 12345
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_secrets(self.write_secrets(document))
+        self.assertIn("telegram_chat_id", str(caught.exception))
+
+    def test_whitespace_only_value_is_rejected(self):
+        document = self.valid_document()
+        document["telegram_bot_token"] = "   "
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_secrets(self.write_secrets(document))
+        self.assertIn("telegram_bot_token", str(caught.exception))
+
+    def test_placeholder_token_is_rejected(self):
+        document = self.valid_document()
+        document["telegram_bot_token"] = "REPLACE_WITH_YOUR_TELEGRAM_BOT_TOKEN"
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_secrets(self.write_secrets(document))
+        self.assertIn("telegram_bot_token", str(caught.exception))
+
+    def test_placeholder_chat_id_is_rejected(self):
+        document = self.valid_document()
+        document["telegram_chat_id"] = "REPLACE_WITH_YOUR_TELEGRAM_CHAT_ID"
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_secrets(self.write_secrets(document))
+        self.assertIn("telegram_chat_id", str(caught.exception))
+
+    def test_error_message_never_contains_a_secret_value(self):
+        token = "123456789:AAH0aVeryLongTokenValue_0123456789"
+        document = self.valid_document()
+        document["telegram_bot_token"] = token
+        document["telegram_chat_id"] = ""
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_secrets(self.write_secrets(document))
+        message = str(caught.exception)
+        self.assertNotIn(token, message)
+        self.assertNotIn("123456789:AAH", message)
+
+    def test_shipped_example_file_carries_placeholders_only(self):
+        document = json.loads(
+            (PROJECT_ROOT / "secrets.example.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(sorted(document), ["telegram_bot_token", "telegram_chat_id"])
+        for value in document.values():
+            self.assertTrue(value.startswith("REPLACE_"))
+
+
+class RuntimeStateTests(unittest.TestCase):
+    """The runtime state is fail-closed and is replaced atomically."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = self._directory.name
+        self.addCleanup(self._directory.cleanup)
+        self.state_path = Path(self.directory) / "state.json"
+
+    def write_state(self, document):
+        if isinstance(document, str):
+            self.state_path.write_text(document, encoding="utf-8")
+        else:
+            self.state_path.write_text(json.dumps(document), encoding="utf-8")
+        return self.state_path
+
+    def valid_document(self):
+        return {
+            "binance_418_halt": False,
+            "next_fetch_not_before_utc": None,
+            "blocked_at_utc": None,
+            "blocked_until_utc": None,
+            "manual_recovery_note": "",
+        }
+
+    def test_valid_state_is_loaded(self):
+        state = main.load_state(self.write_state(self.valid_document()))
+        self.assertFalse(state.binance_418_halt)
+        self.assertIsNone(state.next_fetch_not_before_utc)
+        self.assertIsNone(state.blocked_at_utc)
+        self.assertIsNone(state.blocked_until_utc)
+        self.assertEqual(state.manual_recovery_note, "")
+
+    def test_missing_file_is_rejected(self):
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.state_path)
+
+    def test_malformed_json_is_rejected(self):
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state("{not json"))
+
+    def test_non_object_root_is_rejected(self):
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state([1, 2, 3]))
+
+    def test_missing_key_is_rejected(self):
+        document = self.valid_document()
+        del document["blocked_at_utc"]
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_state(self.write_state(document))
+        self.assertIn("blocked_at_utc", str(caught.exception))
+
+    def test_unexpected_key_is_rejected(self):
+        document = self.valid_document()
+        document["market_data"] = []
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state(document))
+
+    def test_wrong_type_for_halt_flag_is_rejected(self):
+        document = self.valid_document()
+        document["binance_418_halt"] = "false"
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state(document))
+
+    def test_wrong_type_for_manual_note_is_rejected(self):
+        document = self.valid_document()
+        document["manual_recovery_note"] = 12
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state(document))
+
+    def test_naive_timestamp_is_rejected(self):
+        document = self.valid_document()
+        document["blocked_at_utc"] = "2026-12-01T10:00:00"
+        with self.assertRaises(main.ConfigurationError) as caught:
+            main.load_state(self.write_state(document))
+        self.assertIn("blocked_at_utc", str(caught.exception))
+
+    def test_non_utc_timestamp_is_rejected(self):
+        document = self.valid_document()
+        document["blocked_at_utc"] = "2026-12-01T10:00:00+07:00"
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state(document))
+
+    def test_malformed_timestamp_is_rejected(self):
+        document = self.valid_document()
+        document["next_fetch_not_before_utc"] = "not a timestamp"
+        with self.assertRaises(main.ConfigurationError):
+            main.load_state(self.write_state(document))
+
+    def test_utc_timestamp_is_accepted_and_normalized(self):
+        document = self.valid_document()
+        document["blocked_at_utc"] = "2026-12-01T10:00:00Z"
+        state = main.load_state(self.write_state(document))
+        self.assertEqual(
+            state.blocked_at_utc, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        )
+
+    def test_state_write_is_atomic_and_replaces_the_file(self):
+        original = main.RuntimeState(binance_418_halt=False)
+        main.write_state(self.state_path, original)
+        updated = main.RuntimeState(
+            binance_418_halt=True,
+            blocked_at_utc=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            manual_recovery_note="cleared after review",
+        )
+        main.write_state(self.state_path, updated)
+        reloaded = main.load_state(self.state_path)
+        self.assertTrue(reloaded.binance_418_halt)
+        self.assertEqual(reloaded.manual_recovery_note, "cleared after review")
+        self.assertEqual(
+            reloaded.blocked_at_utc, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        )
+
+    def test_no_temporary_file_is_left_behind(self):
+        main.write_state(self.state_path, main.RuntimeState())
+        leftovers = [
+            name
+            for name in os.listdir(self.directory)
+            if name != "state.json"
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_failed_write_preserves_the_previous_valid_state(self):
+        main.write_state(self.state_path, main.RuntimeState(binance_418_halt=False))
+        original = self.state_path.read_text(encoding="utf-8")
+        failing = main.RuntimeState(binance_418_halt=True)
+
+        def exploding_replace(source, target):
+            raise OSError("replacement failed")
+
+        original_replace = os.replace
+        os.replace = exploding_replace
+        try:
+            with self.assertRaises(OSError):
+                main.write_state(self.state_path, failing)
+        finally:
+            os.replace = original_replace
+
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), original)
+        self.assertFalse(main.load_state(self.state_path).binance_418_halt)
+        leftovers = [
+            name for name in os.listdir(self.directory) if name != "state.json"
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_saved_state_round_trips(self):
+        state = main.RuntimeState(
+            binance_418_halt=True,
+            next_fetch_not_before_utc=datetime(
+                2026, 12, 1, 11, 30, tzinfo=timezone.utc
+            ),
+            blocked_at_utc=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            blocked_until_utc=datetime(2026, 12, 1, 10, 5, tzinfo=timezone.utc),
+            manual_recovery_note="note",
+        )
+        main.write_state(self.state_path, state)
+        self.assertEqual(main.load_state(self.state_path), state)
+
+    def test_invalid_state_never_overwrites_the_previous_valid_file(self):
+        main.write_state(self.state_path, main.RuntimeState())
+        original = self.state_path.read_text(encoding="utf-8")
+        naive = datetime(2026, 12, 1, 10, 0)
+        with self.assertRaises(main.ConfigurationError):
+            main.write_state(
+                self.state_path, main.RuntimeState(blocked_at_utc=naive)
+            )
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), original)
+
+
 class ArgumentHandlingTests(unittest.TestCase):
     """Only the documented command lines are accepted."""
-
     def test_no_argument_selects_routine_mode(self):
         self.assertFalse(main.parse_arguments([]).once)
 

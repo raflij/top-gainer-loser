@@ -13,6 +13,9 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - The source PRD is `tasks/prd-binance-futures-market-monitor.md` (Indonesian). `prd.json` in the repo root is the Ralph backlog and is the only file whose `passes` flags get updated.
 - Tests live in `tests/test_main.py` and are run with `python -m unittest discover -s tests` from the repository root.
 - The Windows Task Scheduler definition must stay UTF-16 with an `encoding="UTF-16"` XML declaration; `xml.etree` refuses to parse it otherwise.
+- Runtime configuration files follow one shape: a frozen dataclass produced only by a `load_*()` function that raises `ConfigurationError` for anything invalid. `main.Settings`, `main.Secrets`, and `main.RuntimeState` are all built this way, so downstream tasks can rely on validated, typed values.
+- Timestamps in `state.json` are always timezone-aware UTC. `parse_utc_timestamp()` rejects naive and non-UTC values and `format_utc_timestamp()` rejects naive datetimes too, so a naive local timestamp can never enter or leave the state file.
+- The state file is replaced atomically through `tempfile.mkstemp()` in the same directory plus `os.replace()`. Write permission on the project directory is therefore required, not only on the state file.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -25,4 +28,19 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Useful context: the "missing/malformed/invalid settings exit with code 2 before any Binance request" rule is enforced in `main()`; later tasks must not reorder startup so that a network call precedes settings validation.
   - `main.main()` currently returns exit code 1 after successful validation because the pipeline does not exist yet; TASK-004 replaces this with the real startup sequence and exit-code mapping.
   - No linter is configured in this repository. Quality gate is `python -m unittest discover -s tests` plus `python -m compileall`.
+---
+
+## 2026-12-01 - TASK-002
+- Implemented the secrets loader and the runtime state store: `main.Secrets` plus `load_secrets()`/`load_default_secrets()`, `main.RuntimeState` plus `load_state()`/`load_default_state()`, UTC timestamp parsing and formatting, atomic state writing, and a `state_to_document()` renderer that keeps the stored document shape identical to `state.example.json`.
+- The startup sequence in `main.main()` now validates settings, then secrets, then state, and each failure exits with code 2 before any Binance request.
+- The loader rejects a missing file, malformed JSON, a non-object root, missing or unexpected keys, non-string and whitespace-only values, and unchanged `REPLACE_` placeholders. Error messages name the offending key and never print a secret value.
+- The state loader is fail-closed: a missing, unreadable, malformed, or structurally invalid state file stops the program with code 2 and the state is never recreated silently. Timestamps must be null or timezone-aware UTC ISO-8601 strings.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main._read_json_document(path, label)` is the shared JSON reader for settings, secrets, and state. It reports the file kind, path, and JSON error line, and never echoes file content.
+  - Gotchas encountered: `datetime.fromisoformat()` on Python 3.10 does not accept a trailing `Z`, so `parse_utc_timestamp()` rewrites it to `+00:00` first. A `datetime` that is timezone-aware but not UTC is also rejected, because the state contract fixes UTC.
+  - Gotchas encountered: `format_utc_timestamp()` must itself reject naive datetimes. Without that guard a naive local time silently became a UTC time and an invalid state overwrote the previous valid file.
+  - Useful context: `main.write_state()` validates the document before it writes and removes the temporary file in a `finally` block, so a failed replacement leaves both the old file and the directory untouched.
+  - Useful context: TASK-005 and TASK-006 will set and clear `binance_418_halt`, `blocked_at_utc`, `blocked_until_utc`, and `next_fetch_not_before_utc`. They must build a new `RuntimeState` and call `write_state()`; never edit the JSON document directly.
+  - The runtime `secrets.json` and `state.json` are ignored by git and are not present in the repository, so `main.main()` currently exits with code 2 at the secrets step on a fresh clone.
 ---

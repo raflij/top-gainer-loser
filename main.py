@@ -10,11 +10,14 @@ No Binance account API key, no trading, and no market data storage are used.
 """
 
 import json
+import os
 import sys
+import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
 # Fixed program values. These are code constants, not settings.
@@ -262,6 +265,255 @@ def load_default_settings() -> Settings:
 
 
 # ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+
+REQUIRED_SECRET_KEYS: Tuple[str, ...] = ("telegram_bot_token", "telegram_chat_id")
+
+_PLACEHOLDER_PREFIX = "REPLACE"
+
+
+@dataclass(frozen=True)
+class Secrets:
+    """Telegram credentials loaded from the runtime secrets file."""
+
+    telegram_bot_token: str
+    telegram_chat_id: str
+
+
+def _read_json_document(path: Path, label: str) -> Any:
+    """Read a JSON document. Errors never expose the file content."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ConfigurationError("%s file not found: %s" % (label, path))
+    except OSError as exc:
+        raise ConfigurationError(
+            "%s file cannot be read: %s (%s)" % (label, path, exc.__class__.__name__)
+        )
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError(
+            "%s file is not valid JSON: %s (line %d)" % (label, path, exc.lineno)
+        )
+
+
+def _reject_placeholder(key: str) -> None:
+    """Refuse an unchanged example placeholder. The value is never printed."""
+    raise ConfigurationError(
+        "secrets file key '%s' still holds the example placeholder; replace it "
+        "with the real value" % key
+    )
+
+
+def load_secrets(path: Path) -> Secrets:
+    """Load and validate the runtime secrets file.
+
+    A missing file, malformed JSON, a missing key, a non-string value, a
+    whitespace-only value, or an unchanged placeholder is rejected. Error
+    messages name the offending key but never print any secret value.
+    """
+    document = _read_json_document(path, "secrets")
+    if not isinstance(document, dict):
+        raise ConfigurationError("secrets file must contain a JSON object")
+
+    missing = [key for key in REQUIRED_SECRET_KEYS if key not in document]
+    if missing:
+        raise ConfigurationError(
+            "secrets file is missing required keys: %s" % ", ".join(sorted(missing))
+        )
+
+    values: Dict[str, str] = {}
+    for key in REQUIRED_SECRET_KEYS:
+        value = document[key]
+        if not isinstance(value, str):
+            raise ConfigurationError("secrets file key '%s' must be a string" % key)
+        if not value.strip():
+            raise ConfigurationError(
+                "secrets file key '%s' must not be empty or whitespace only" % key
+            )
+        if value.strip().upper().startswith(_PLACEHOLDER_PREFIX):
+            _reject_placeholder(key)
+        values[key] = value.strip()
+    return Secrets(
+        telegram_bot_token=values["telegram_bot_token"],
+        telegram_chat_id=values["telegram_chat_id"],
+    )
+
+
+def load_default_secrets() -> Secrets:
+    """Load secrets.json from the project directory."""
+    return load_secrets(SECRETS_FILE)
+
+
+# ---------------------------------------------------------------------------
+# Runtime state
+# ---------------------------------------------------------------------------
+
+STATE_KEYS: Tuple[str, ...] = (
+    "binance_418_halt",
+    "next_fetch_not_before_utc",
+    "blocked_at_utc",
+    "blocked_until_utc",
+    "manual_recovery_note",
+)
+
+TIMESTAMP_STATE_KEYS: Tuple[str, ...] = (
+    "next_fetch_not_before_utc",
+    "blocked_at_utc",
+    "blocked_until_utc",
+)
+
+
+@dataclass(frozen=True)
+class RuntimeState:
+    """Control state that must survive a restart. It holds no market data."""
+
+    binance_418_halt: bool = False
+    next_fetch_not_before_utc: Optional[datetime] = None
+    blocked_at_utc: Optional[datetime] = None
+    blocked_until_utc: Optional[datetime] = None
+    manual_recovery_note: str = ""
+
+
+def parse_utc_timestamp(value: Any, key: str) -> Optional[datetime]:
+    """Parse a timezone-aware UTC ISO-8601 timestamp, or None for null."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigurationError(
+            "state file key '%s' must be null or a timezone-aware UTC ISO-8601 "
+            "timestamp" % key
+        )
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ConfigurationError(
+            "state file key '%s' is not a valid ISO-8601 timestamp" % key
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ConfigurationError(
+            "state file key '%s' must carry a UTC offset" % key
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def format_utc_timestamp(value: Optional[datetime]) -> Optional[str]:
+    """Render a timestamp as a timezone-aware UTC ISO-8601 string."""
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ConfigurationError(
+            "state timestamp must be timezone-aware UTC; a naive local timestamp "
+            "is never accepted"
+        )
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def load_state(path: Path) -> RuntimeState:
+    """Load and validate the runtime state file.
+
+    A missing, unreadable, malformed, or structurally invalid state file is a
+    fail-closed startup error. The program never recreates the state silently.
+    """
+    document = _read_json_document(path, "state")
+    if not isinstance(document, dict):
+        raise ConfigurationError("state file must contain a JSON object")
+
+    missing = [key for key in STATE_KEYS if key not in document]
+    if missing:
+        raise ConfigurationError(
+            "state file is missing required keys: %s" % ", ".join(sorted(missing))
+        )
+    unknown = [key for key in document if key not in STATE_KEYS]
+    if unknown:
+        raise ConfigurationError(
+            "state file holds unexpected keys: %s" % ", ".join(sorted(unknown))
+        )
+
+    halt = document["binance_418_halt"]
+    if not isinstance(halt, bool):
+        raise ConfigurationError("state file key 'binance_418_halt' must be a boolean")
+
+    note = document["manual_recovery_note"]
+    if not isinstance(note, str):
+        raise ConfigurationError(
+            "state file key 'manual_recovery_note' must be a string"
+        )
+
+    timestamps = {
+        key: parse_utc_timestamp(document[key], key) for key in TIMESTAMP_STATE_KEYS
+    }
+    return RuntimeState(
+        binance_418_halt=halt,
+        next_fetch_not_before_utc=timestamps["next_fetch_not_before_utc"],
+        blocked_at_utc=timestamps["blocked_at_utc"],
+        blocked_until_utc=timestamps["blocked_until_utc"],
+        manual_recovery_note=note,
+    )
+
+
+def load_default_state() -> RuntimeState:
+    """Load state.json from the project directory."""
+    return load_state(STATE_FILE)
+
+
+def state_to_document(state: RuntimeState) -> Dict[str, Any]:
+    """Render the runtime state as the JSON document that is stored on disk."""
+    return {
+        "binance_418_halt": state.binance_418_halt,
+        "next_fetch_not_before_utc": format_utc_timestamp(
+            state.next_fetch_not_before_utc
+        ),
+        "blocked_at_utc": format_utc_timestamp(state.blocked_at_utc),
+        "blocked_until_utc": format_utc_timestamp(state.blocked_until_utc),
+        "manual_recovery_note": state.manual_recovery_note,
+    }
+
+
+def write_state(path: Path, state: RuntimeState) -> None:
+    """Validate and store the runtime state atomically.
+
+    The document is written to a temporary file in the same directory, flushed
+    and fsynced, then moved over the target with os.replace. An interrupted
+    write never leaves partial JSON behind, and an invalid state never
+    overwrites the previous valid file.
+
+    Atomic replacement needs write permission on the project directory itself,
+    not only on the state file, because the temporary file is created there.
+    """
+    document = state_to_document(state)
+    for key in TIMESTAMP_STATE_KEYS:
+        parse_utc_timestamp(document[key], key)
+    directory = path.parent
+    handle = None
+    temporary_path: Optional[Path] = None
+    try:
+        file_descriptor, temporary_name = tempfile.mkstemp(
+            dir=str(directory), prefix=path.name + ".", suffix=".tmp"
+        )
+        temporary_path = Path(temporary_name)
+        handle = os.fdopen(file_descriptor, "w", encoding="utf-8")
+        json.dump(document, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.close()
+        handle = None
+        os.replace(str(temporary_path), str(path))
+        temporary_path = None
+    finally:
+        if handle is not None:
+            handle.close()
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+# ---------------------------------------------------------------------------
 # Runtime prerequisites
 # ---------------------------------------------------------------------------
 
@@ -325,6 +577,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         settings = load_default_settings()
     except ConfigurationError as exc:
         print("configuration error: %s" % exc, file=sys.stderr)
+        return EXIT_CODE_INVALID_CONFIGURATION
+
+    try:
+        load_default_secrets()
+    except ConfigurationError as exc:
+        print("secrets error: %s" % exc, file=sys.stderr)
+        return EXIT_CODE_INVALID_CONFIGURATION
+
+    try:
+        load_default_state()
+    except ConfigurationError as exc:
+        print("state error: %s" % exc, file=sys.stderr)
         return EXIT_CODE_INVALID_CONFIGURATION
 
     print(

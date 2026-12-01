@@ -37,7 +37,7 @@
         "Unit tests cover placeholder and non-string rejection, absence of secret values in error messages, missing/malformed/invalid state handling, atomic write behavior including failure during write, and preservation of the previous valid state; tests pass."
       ],
       "priority": 2,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-016 (secrets) and the state.json rules in Project Structure; supports FR-28, FR-36, FR-38."
     },
     {
