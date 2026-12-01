@@ -36,7 +36,7 @@
         "Unit tests in tests/test_report_parser.py cover the real report fixture, UTC/WIB and Indonesian months, number separators, missing timezone, stale/future timestamps, market-wide same-sign 24h changes, duplicates, wrong group counts, and malformed inputs."
       ],
       "priority": 2,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {

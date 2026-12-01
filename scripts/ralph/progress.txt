@@ -7,6 +7,7 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
 - `load_analyzer_settings()` supports either a nested `"analyzer"` object inside `settings.json` or top-level keys, keeping `main.load_settings()` isolated.
 - Monetary/ratio/allocation settings (`position_margin_allocation_pct`, `target_rr`, `entry_allocation_split`, `reference_margin_total_usdt`) are parsed strictly from JSON strings into `decimal.Decimal`, rejecting floats, ints, and booleans.
 - Secrets (`AnalyzerSecrets`, `AnalyzerSecretRedactor`) use `repr=False` with explicit redacted `__repr__` and `sanitize_analyzer_exception()` to prevent leaking `telegram_bot_token` or `ai_api_key`.
+- `analyzer/report_parser.py` reuses `main.INDONESIAN_MONTH_NAMES`, `main.REPORT_TITLE`, `main.REPORT_STRONGEST_HEADING`, and `main.REPORT_WEAKEST_HEADING` directly so legacy report layout changes stay single-sourced.
 
 ## 2026-12-01 - US-001
 - Implemented `analyzer/__init__.py` and `analyzer/settings.py` with `AnalyzerSettings`, `AnalyzerSecrets`, `AnalyzerSecretRedactor`, `sanitize_analyzer_exception`, `load_analyzer_settings`, and `load_analyzer_secrets`.
@@ -15,4 +16,13 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
 - **Learnings for future iterations:**
   - `main.load_settings()` and `main.load_secrets()` do not reject extra keys, so `settings.json` and `secrets.json` can safely share configuration with the analyzer without altering `main.py`.
   - `.gitignore` already ignores `/secrets.json`.
+---
+
+## 2026-12-01 - US-002
+- Implemented `analyzer/report_parser.py` with `ReportParseError`, `ParsedReportEntry`, `ParsedMarketReport`, `parse_report_timestamp`, `validate_report_timestamp`, and `parse_market_report`.
+- Added unit tests in `tests/test_report_parser.py` (10 tests covering real `main.build_report()` fixture, UTC/WIB + all Indonesian months, number separators, missing/unsupported timezone, stale/future timestamps, market-wide same-sign changes, duplicates, wrong group counts, multiple headers/sections/timestamps, NaN/Infinity, and missing fields).
+- Files changed: `analyzer/report_parser.py`, `tests/test_report_parser.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - Legacy `main.build_report()` formats prices without thousands separators and `Volume 24J` with US comma-thousands + period-decimal (`123,456,789.12`).
+  - Note: Running `python -m unittest discover -s tests` hits a pre-existing slow/network routine test in `tests/test_main.py` (`waiting for the hour boundary | remaining_seconds=462.9`) and two `FF` failures in `tests/test_main.py`.
 ---
