@@ -28,6 +28,17 @@ MAX_MARKET_DATA_WORKERS = 5
 PREMIUM_INDEX_ENDPOINT = "/fapi/v1/premiumIndex"
 BOOK_TICKER_ENDPOINT = "/fapi/v1/ticker/bookTicker"
 KLINES_ENDPOINT = "/fapi/v1/klines"
+DEPTH_ENDPOINT = "/fapi/v1/depth"
+AGG_TRADES_ENDPOINT = "/fapi/v1/aggTrades"
+MARK_PRICE_KLINES_ENDPOINT = "/fapi/v1/markPriceKlines"
+
+AGG_TRADES_PAGE_LIMIT = 1000
+AGG_TRADES_MAX_PAGES = 5
+MARK_PRICE_KLINE_INTERVAL = "1m"
+MARK_PRICE_KLINE_MS = 60_000
+RPI_EXCLUDED_DEPTH_NOTE = (
+    "Binance depth excludes RPI orders; treat visible book as indicative only."
+)
 
 
 class MarketDataError(Exception):
@@ -474,7 +485,7 @@ class AnalyzerBinanceTransport:
 
 def _extract_exchange_time_ms(endpoint: str, payload: Any) -> Optional[int]:
     if isinstance(payload, dict):
-        for key in ("serverTime", "time", "closeTime"):
+        for key in ("serverTime", "time", "closeTime", "T", "E"):
             val = _parse_optional_int_ms(payload.get(key))
             if val is not None:
                 return val
@@ -837,3 +848,612 @@ def fetch_initial_market_data(
         weakest=weakest_snaps,
         invalid_symbols=invalid_list,
     )
+
+
+@dataclass(frozen=True)
+class DepthLevel:
+    """Single indicative price/quantity level from /fapi/v1/depth."""
+
+    price: Decimal
+    qty: Decimal
+
+
+@dataclass(frozen=True)
+class IndicativeDepthSnapshot:
+    """Indicative order-book depth snapshot (RPI orders excluded by Binance)."""
+
+    symbol: str
+    last_update_id: Optional[int]
+    event_time_ms: Optional[int]
+    transaction_time_ms: Optional[int]
+    bids: Tuple[DepthLevel, ...]
+    asks: Tuple[DepthLevel, ...]
+    trace: EndpointTrace
+    is_indicative: bool = True
+    rpi_excluded_note: str = RPI_EXCLUDED_DEPTH_NOTE
+
+
+@dataclass(frozen=True)
+class AggTrade:
+    """Normalized Binance aggregate trade record."""
+
+    agg_id: int
+    price: Decimal
+    qty: Decimal
+    time_ms: int
+
+
+@dataclass(frozen=True)
+class MarkPriceCandle:
+    """Normalized Binance 1m Mark Price kline candle."""
+
+    open_time_ms: int
+    close_time_ms: int
+    open_price: Decimal
+    high_price: Decimal
+    low_price: Decimal
+    close_price: Decimal
+
+
+@dataclass(frozen=True)
+class SelectedCandidateSpec:
+    """Validated candidate parameters required for post-analysis verification."""
+
+    direction: str
+    symbol: str
+    entry_1: Decimal
+    stop_loss: Decimal
+    tp_1: Decimal
+
+
+@dataclass(frozen=True)
+class FinalCandidateSnapshot:
+    """Fresh post-AI snapshot for a single selected candidate."""
+
+    symbol: str
+    last_price: Decimal
+    mark_price: Decimal
+    best_bid_price: Decimal
+    best_bid_qty: Decimal
+    best_ask_price: Decimal
+    best_ask_qty: Decimal
+    depth: IndicativeDepthSnapshot
+    traces: Tuple[EndpointTrace, ...]
+
+
+@dataclass(frozen=True)
+class CandidateVerificationResult:
+    """Result of freshness, depth, aggTrades, and markPriceKlines verification."""
+
+    direction: str
+    symbol: str
+    passed: bool
+    touch_verification_complete: bool
+    status_label: str
+    invalid_reason: Optional[str]
+    final_snapshot: Optional[FinalCandidateSnapshot]
+    agg_trades_count: int
+    agg_trades_pages_fetched: int
+    mark_price_candles_count: int
+    verification_time_ms: Optional[int]
+    traces: Tuple[EndpointTrace, ...]
+
+
+def _parse_depth_levels(raw_levels: Any, side: str) -> Tuple[DepthLevel, ...]:
+    if not isinstance(raw_levels, list):
+        raise _SymbolFetchError(f"depth_invalid_{side}")
+    levels: List[DepthLevel] = []
+    for item in raw_levels:
+        if not isinstance(item, list) or len(item) < 2:
+            raise _SymbolFetchError(f"depth_malformed_{side}_level")
+        try:
+            price = _parse_strict_decimal(item[0], f"depth_{side}_price", positive=True)
+            qty = _parse_strict_decimal(item[1], f"depth_{side}_qty", non_negative=True)
+        except ValueError as exc:
+            raise _SymbolFetchError(f"depth_invalid_{side}_value:{exc}") from exc
+        levels.append(DepthLevel(price=price, qty=qty))
+    return tuple(levels)
+
+
+def _parse_depth(
+    payload: Any,
+    symbol: str,
+    trace: EndpointTrace,
+) -> IndicativeDepthSnapshot:
+    if not isinstance(payload, dict):
+        raise _SymbolFetchError("depth_invalid_payload")
+    bids = _parse_depth_levels(payload.get("bids"), "bids")
+    asks = _parse_depth_levels(payload.get("asks"), "asks")
+    return IndicativeDepthSnapshot(
+        symbol=symbol,
+        last_update_id=_parse_optional_int_ms(payload.get("lastUpdateId")),
+        event_time_ms=_parse_optional_int_ms(payload.get("E")),
+        transaction_time_ms=_parse_optional_int_ms(payload.get("T")),
+        bids=bids,
+        asks=asks,
+        trace=trace,
+    )
+
+
+def _parse_agg_trades(payload: Any) -> Tuple[AggTrade, ...]:
+    if not isinstance(payload, list):
+        raise _SymbolFetchError("agg_trades_invalid_payload")
+    trades: List[AggTrade] = []
+    for row in payload:
+        if not isinstance(row, dict):
+            raise _SymbolFetchError("agg_trades_malformed_entry")
+        agg_id = _parse_optional_int_ms(row.get("a"))
+        time_ms = _parse_optional_int_ms(row.get("T"))
+        if agg_id is None or time_ms is None:
+            raise _SymbolFetchError("agg_trades_invalid_ids_or_time")
+        try:
+            price = _parse_strict_decimal(row.get("p"), "agg_trade_price", positive=True)
+            qty = _parse_strict_decimal(
+                row.get("q", "0"), "agg_trade_qty", non_negative=True
+            )
+        except ValueError as exc:
+            raise _SymbolFetchError(f"agg_trades_invalid_value:{exc}") from exc
+        trades.append(AggTrade(agg_id=agg_id, price=price, qty=qty, time_ms=time_ms))
+    return tuple(trades)
+
+
+def _parse_mark_price_klines(payload: Any) -> Tuple[MarkPriceCandle, ...]:
+    if not isinstance(payload, list) or not payload:
+        raise _SymbolFetchError("mark_price_klines_empty")
+    candles: List[MarkPriceCandle] = []
+    for row in payload:
+        if not isinstance(row, list) or len(row) < 5:
+            raise _SymbolFetchError("mark_price_klines_malformed")
+        open_ms = _parse_optional_int_ms(row[0])
+        if len(row) >= 7:
+            close_ms = _parse_optional_int_ms(row[6])
+        else:
+            close_ms = open_ms + MARK_PRICE_KLINE_MS - 1 if open_ms is not None else None
+        if open_ms is None or close_ms is None or open_ms > close_ms:
+            raise _SymbolFetchError("mark_price_klines_invalid_time")
+        try:
+            open_p = _parse_strict_decimal(row[1], "mark_open", positive=True)
+            high_p = _parse_strict_decimal(row[2], "mark_high", positive=True)
+            low_p = _parse_strict_decimal(row[3], "mark_low", positive=True)
+            close_p = _parse_strict_decimal(row[4], "mark_close", positive=True)
+        except ValueError as exc:
+            raise _SymbolFetchError(f"mark_price_klines_invalid_value:{exc}") from exc
+        candles.append(
+            MarkPriceCandle(
+                open_time_ms=open_ms,
+                close_time_ms=close_ms,
+                open_price=open_p,
+                high_price=high_p,
+                low_price=low_p,
+                close_price=close_p,
+            )
+        )
+    return tuple(candles)
+
+
+def fetch_candidate_depth(
+    transport: AnalyzerBinanceTransport,
+    symbol: str,
+    depth_limit: int,
+    deadline_monotonic: float,
+) -> IndicativeDepthSnapshot:
+    """Fetch indicative /fapi/v1/depth for one validated selected candidate."""
+    resp, trace = transport.get_json(
+        DEPTH_ENDPOINT,
+        deadline_monotonic=deadline_monotonic,
+        params={"symbol": symbol, "limit": depth_limit},
+        symbol=symbol,
+    )
+    return _parse_depth(resp.payload, symbol, trace)
+
+
+def fetch_final_candidate_snapshot(
+    transport: AnalyzerBinanceTransport,
+    symbol: str,
+    depth_limit: int,
+    deadline_monotonic: float,
+) -> FinalCandidateSnapshot:
+    """Re-fetch current last price, Mark Price, best bid/ask, and depth."""
+    traces: List[EndpointTrace] = []
+
+    ticker_resp, ticker_trace = transport.get_json(
+        main.TICKER_24H_ENDPOINT,
+        deadline_monotonic=deadline_monotonic,
+        params={"symbol": symbol},
+        symbol=symbol,
+    )
+    traces.append(ticker_trace)
+    last_price, _, _ = _parse_24h_ticker(ticker_resp.payload, symbol)
+
+    prem_resp, prem_trace = transport.get_json(
+        PREMIUM_INDEX_ENDPOINT,
+        deadline_monotonic=deadline_monotonic,
+        params={"symbol": symbol},
+        symbol=symbol,
+    )
+    traces.append(prem_trace)
+    mark_price, _ = _parse_premium_index(prem_resp.payload, symbol)
+
+    book_resp, book_trace = transport.get_json(
+        BOOK_TICKER_ENDPOINT,
+        deadline_monotonic=deadline_monotonic,
+        params={"symbol": symbol},
+        symbol=symbol,
+    )
+    traces.append(book_trace)
+    bid_price, bid_qty, ask_price, ask_qty = _parse_book_ticker(
+        book_resp.payload, symbol
+    )
+
+    depth = fetch_candidate_depth(
+        transport, symbol, depth_limit, deadline_monotonic
+    )
+    traces.append(depth.trace)
+
+    return FinalCandidateSnapshot(
+        symbol=symbol,
+        last_price=last_price,
+        mark_price=mark_price,
+        best_bid_price=bid_price,
+        best_bid_qty=bid_qty,
+        best_ask_price=ask_price,
+        best_ask_qty=ask_qty,
+        depth=depth,
+        traces=tuple(traces),
+    )
+
+
+def fetch_agg_trades_window(
+    transport: AnalyzerBinanceTransport,
+    symbol: str,
+    analysis_time_ms: int,
+    verification_time_ms: int,
+    deadline_monotonic: float,
+) -> Tuple[Tuple[AggTrade, ...], bool, int, Tuple[EndpointTrace, ...]]:
+    """Fetch /fapi/v1/aggTrades covering [analysis_time_ms, verification_time_ms].
+
+    Page 1 uses startTime/endTime/limit=1000. Subsequent pages (up to 5 total)
+    use fromId = last_agg_id + 1 WITHOUT startTime/endTime (avoiding -1128).
+    Returns (trades_in_window, is_complete, pages_fetched, traces).
+    """
+    collected: List[AggTrade] = []
+    traces: List[EndpointTrace] = []
+    last_agg_id: Optional[int] = None
+
+    for page_num in range(1, AGG_TRADES_MAX_PAGES + 1):
+        if page_num == 1:
+            params: Dict[str, Any] = {
+                "symbol": symbol,
+                "startTime": analysis_time_ms,
+                "endTime": verification_time_ms,
+                "limit": AGG_TRADES_PAGE_LIMIT,
+            }
+        else:
+            assert last_agg_id is not None
+            params = {
+                "symbol": symbol,
+                "fromId": last_agg_id + 1,
+                "limit": AGG_TRADES_PAGE_LIMIT,
+            }
+
+        resp, trace = transport.get_json(
+            AGG_TRADES_ENDPOINT,
+            deadline_monotonic=deadline_monotonic,
+            params=params,
+            symbol=symbol,
+        )
+        traces.append(trace)
+        page_trades = _parse_agg_trades(resp.payload)
+
+        if not page_trades:
+            return tuple(collected), True, page_num, tuple(traces)
+
+        for trade in page_trades:
+            if analysis_time_ms <= trade.time_ms <= verification_time_ms:
+                collected.append(trade)
+
+        newest_agg_id = page_trades[-1].agg_id
+        if last_agg_id is not None and newest_agg_id <= last_agg_id:
+            raise _SymbolFetchError("agg_trades_non_monotonic_id")
+        last_agg_id = newest_agg_id
+
+        if page_trades[-1].time_ms > verification_time_ms:
+            return tuple(collected), True, page_num, tuple(traces)
+
+        if len(page_trades) < AGG_TRADES_PAGE_LIMIT:
+            return tuple(collected), True, page_num, tuple(traces)
+
+    return tuple(collected), False, AGG_TRADES_MAX_PAGES, tuple(traces)
+
+
+def fetch_mark_price_klines_window(
+    transport: AnalyzerBinanceTransport,
+    symbol: str,
+    analysis_time_ms: int,
+    verification_time_ms: int,
+    deadline_monotonic: float,
+) -> Tuple[Tuple[MarkPriceCandle, ...], EndpointTrace]:
+    """Fetch 1m /fapi/v1/markPriceKlines covering [analysis_time_ms, verification_time_ms]."""
+    aligned_start_ms = (analysis_time_ms // MARK_PRICE_KLINE_MS) * MARK_PRICE_KLINE_MS
+    candles_needed = max(
+        1,
+        ((verification_time_ms - aligned_start_ms) // MARK_PRICE_KLINE_MS) + 2,
+    )
+    limit = min(1500, candles_needed)
+    resp, trace = transport.get_json(
+        MARK_PRICE_KLINES_ENDPOINT,
+        deadline_monotonic=deadline_monotonic,
+        params={
+            "symbol": symbol,
+            "interval": MARK_PRICE_KLINE_INTERVAL,
+            "startTime": aligned_start_ms,
+            "endTime": verification_time_ms,
+            "limit": limit,
+        },
+        symbol=symbol,
+    )
+    all_candles = _parse_mark_price_klines(resp.payload)
+    overlapping = tuple(
+        c
+        for c in all_candles
+        if c.close_time_ms >= analysis_time_ms and c.open_time_ms <= verification_time_ms
+    )
+    if not overlapping:
+        raise _SymbolFetchError("mark_price_klines_no_coverage")
+    return overlapping, trace
+
+
+def evaluate_candidate_touch_and_freshness(
+    candidate: SelectedCandidateSpec,
+    final_snapshot: FinalCandidateSnapshot,
+    agg_trades: Sequence[AggTrade],
+    agg_trades_complete: bool,
+    mark_price_candles: Sequence[MarkPriceCandle],
+    *,
+    analysis_time_ms: int,
+    verification_end_monotonic: float,
+    max_snapshot_seconds: float,
+) -> Optional[str]:
+    """Pure gap-safe verification of snapshot freshness, aggTrades, and Mark Price SL.
+
+    Returns None when the candidate passes all checks, or an explicit invalidation
+    reason string when invalidated.
+    """
+    direction = candidate.direction.upper()
+    if direction not in ("LONG", "SHORT"):
+        return "invalid_candidate_direction"
+
+    # 1. Final snapshot freshness (monotonic age of every required final trace)
+    for trace in final_snapshot.traces:
+        if (verification_end_monotonic - trace.received_monotonic) > max_snapshot_seconds:
+            return "final_snapshot_stale"
+
+    # 2. aggTrades completeness
+    if not agg_trades_complete:
+        return "agg_trades_page_cap_exceeded"
+
+    # 3. Mark Price 1m klines coverage & SL touch (conservative on overlapping candles)
+    if not mark_price_candles:
+        return "mark_price_klines_no_coverage"
+
+    for candle in mark_price_candles:
+        overlaps_analysis = (
+            candle.open_time_ms <= analysis_time_ms <= candle.close_time_ms
+        )
+        if direction == "LONG" and candle.low_price <= candidate.stop_loss:
+            return (
+                "mark_price_sl_ambiguous_overlap"
+                if overlaps_analysis
+                else "sl_touched_on_mark_price"
+            )
+        if direction == "SHORT" and candle.high_price >= candidate.stop_loss:
+            return (
+                "mark_price_sl_ambiguous_overlap"
+                if overlaps_analysis
+                else "sl_touched_on_mark_price"
+            )
+
+    # 4. aggTrades Entry_1 and TP_1 touch checks
+    for trade in agg_trades:
+        if direction == "LONG":
+            if trade.price <= candidate.entry_1:
+                return "entry_1_touched_before_send"
+            if trade.price >= candidate.tp_1:
+                return "tp_1_touched_before_send"
+        else:
+            if trade.price >= candidate.entry_1:
+                return "entry_1_touched_before_send"
+            if trade.price <= candidate.tp_1:
+                return "tp_1_touched_before_send"
+
+    # 5. Final snapshot gap-safe price side check
+    final_last = final_snapshot.last_price
+    final_mark = final_snapshot.mark_price
+    if direction == "LONG":
+        if not (
+            candidate.stop_loss < candidate.entry_1 < final_last < candidate.tp_1
+            and final_mark > candidate.stop_loss
+        ):
+            return "final_price_side_violation"
+    else:
+        if not (
+            candidate.tp_1 < final_last < candidate.entry_1 < candidate.stop_loss
+            and final_mark < candidate.stop_loss
+        ):
+            return "final_price_side_violation"
+
+    return None
+
+
+def verify_selected_candidate(
+    candidate: SelectedCandidateSpec,
+    settings: AnalyzerSettings,
+    *,
+    analysis_time_ms: int,
+    transport: Optional[AnalyzerBinanceTransport] = None,
+    deadline_monotonic: Optional[float] = None,
+    session: Any = None,
+    monotonic: Optional[Callable[[], float]] = None,
+    utc_now: Optional[Callable[[], datetime]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    redactor: Optional[AnalyzerSecretRedactor] = None,
+) -> CandidateVerificationResult:
+    """Verify one selected candidate with fresh snapshots, depth, aggTrades, and Mark Price klines."""
+    active_transport = transport or AnalyzerBinanceTransport(
+        settings,
+        session=session,
+        monotonic=monotonic,
+        utc_now=utc_now,
+        sleep=sleep,
+        redactor=redactor,
+    )
+    deadline = (
+        deadline_monotonic
+        if deadline_monotonic is not None
+        else active_transport.monotonic() + float(settings.analysis_deadline_seconds)
+    )
+    direction = candidate.direction.upper()
+    traces: List[EndpointTrace] = []
+    final_snapshot: Optional[FinalCandidateSnapshot] = None
+    verification_time_ms: Optional[int] = None
+    agg_trades_count = 0
+    agg_pages_fetched = 0
+    mark_candles_count = 0
+
+    try:
+        final_snapshot = fetch_final_candidate_snapshot(
+            active_transport,
+            candidate.symbol,
+            settings.depth_limit_selected_symbols,
+            deadline,
+        )
+        traces.extend(final_snapshot.traces)
+
+        time_resp, time_trace = active_transport.get_json(
+            main.SERVER_TIME_ENDPOINT,
+            deadline_monotonic=deadline,
+        )
+        traces.append(time_trace)
+        verification_time_ms = main.parse_server_time(time_resp.payload)
+        verification_end_monotonic = active_transport.monotonic()
+
+        if verification_time_ms < analysis_time_ms:
+            return CandidateVerificationResult(
+                direction=direction,
+                symbol=candidate.symbol,
+                passed=False,
+                touch_verification_complete=False,
+                status_label="GAGAL",
+                invalid_reason="invalid_verification_window",
+                final_snapshot=final_snapshot,
+                agg_trades_count=0,
+                agg_trades_pages_fetched=0,
+                mark_price_candles_count=0,
+                verification_time_ms=verification_time_ms,
+                traces=tuple(traces),
+            )
+
+        agg_trades, agg_complete, agg_pages_fetched, agg_traces = fetch_agg_trades_window(
+            active_transport,
+            candidate.symbol,
+            analysis_time_ms,
+            verification_time_ms,
+            deadline,
+        )
+        traces.extend(agg_traces)
+        agg_trades_count = len(agg_trades)
+
+        mark_candles, mark_trace = fetch_mark_price_klines_window(
+            active_transport,
+            candidate.symbol,
+            analysis_time_ms,
+            verification_time_ms,
+            deadline,
+        )
+        traces.append(mark_trace)
+        mark_candles_count = len(mark_candles)
+
+        invalid_reason = evaluate_candidate_touch_and_freshness(
+            candidate,
+            final_snapshot,
+            agg_trades,
+            agg_complete,
+            mark_candles,
+            analysis_time_ms=analysis_time_ms,
+            verification_end_monotonic=verification_end_monotonic,
+            max_snapshot_seconds=float(settings.market_data_max_snapshot_seconds),
+        )
+        passed = invalid_reason is None
+        return CandidateVerificationResult(
+            direction=direction,
+            symbol=candidate.symbol,
+            passed=passed,
+            touch_verification_complete=agg_complete,
+            status_label="LOLOS" if passed else "GAGAL",
+            invalid_reason=invalid_reason,
+            final_snapshot=final_snapshot,
+            agg_trades_count=agg_trades_count,
+            agg_trades_pages_fetched=agg_pages_fetched,
+            mark_price_candles_count=mark_candles_count,
+            verification_time_ms=verification_time_ms,
+            traces=tuple(traces),
+        )
+    except MarketDataHaltError:
+        raise
+    except (MarketDataError, main.ServerTimeError) as exc:
+        reason = exc.reason if isinstance(exc, MarketDataError) else "server_time_failed"
+        return CandidateVerificationResult(
+            direction=direction,
+            symbol=candidate.symbol,
+            passed=False,
+            touch_verification_complete=False,
+            status_label="GAGAL",
+            invalid_reason=f"verification_incomplete:{reason}",
+            final_snapshot=final_snapshot,
+            agg_trades_count=agg_trades_count,
+            agg_trades_pages_fetched=agg_pages_fetched,
+            mark_price_candles_count=mark_candles_count,
+            verification_time_ms=verification_time_ms,
+            traces=tuple(traces),
+        )
+
+
+def verify_selected_candidates(
+    candidates: Sequence[SelectedCandidateSpec],
+    settings: AnalyzerSettings,
+    *,
+    analysis_time_ms: int,
+    transport: Optional[AnalyzerBinanceTransport] = None,
+    deadline_monotonic: Optional[float] = None,
+    session: Any = None,
+    monotonic: Optional[Callable[[], float]] = None,
+    utc_now: Optional[Callable[[], datetime]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    redactor: Optional[AnalyzerSecretRedactor] = None,
+) -> Dict[str, CandidateVerificationResult]:
+    """Verify selected LONG/SHORT candidates sequentially using a shared transport."""
+    active_transport = transport or AnalyzerBinanceTransport(
+        settings,
+        session=session,
+        monotonic=monotonic,
+        utc_now=utc_now,
+        sleep=sleep,
+        redactor=redactor,
+    )
+    deadline = (
+        deadline_monotonic
+        if deadline_monotonic is not None
+        else active_transport.monotonic() + float(settings.analysis_deadline_seconds)
+    )
+    results: Dict[str, CandidateVerificationResult] = {}
+    for candidate in candidates:
+        res = verify_selected_candidate(
+            candidate,
+            settings,
+            analysis_time_ms=analysis_time_ms,
+            transport=active_transport,
+            deadline_monotonic=deadline,
+        )
+        results[res.direction] = res
+    return results
+

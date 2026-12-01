@@ -91,7 +91,7 @@
         "Unit tests in tests/test_touch_verification.py cover depth fetch scope, snapshot staleness, aggTrades pagination (verifying fromId is never combined with startTime/endTime and page-cap invalidation), gap-safe LONG/SHORT Entry/TP/SL touches, ambiguous overlapping Mark Price candle, final price side check, and endpoint failures."
       ],
       "priority": 5,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {
