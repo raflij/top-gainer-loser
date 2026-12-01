@@ -117,6 +117,15 @@ raises `main.ContractListError` for every unusable answer.
 - `main.REQUEST_WEIGHTS` records the documented weight of every request of a
   round and `main.ROUND_REQUEST_WEIGHT` is their sum. The reviewed reference
   total is 42 weight units.
+- The ranking candidates come from `main.select_ranking_candidates()`.
+  `main.RankingCandidate` carries the decimal values and the tick size, and
+  nothing is rounded there.
+- A market value is parsed by `main._parse_decimal_value()`, which returns
+  `None` for an unusable value instead of raising. A value that is unusable
+  removes only its own contract from the ranking; it never cancels the round.
+  Round-level integrity failures cancel the round.
+- The threshold comparison is `>=` with a `Decimal` on both sides. A value
+  exactly at `min_quote_volume_usdt` is accepted.
 
 ## Startup order
 

@@ -3269,5 +3269,292 @@ class MarketSummaryTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 2)
 
 
+class CandidateSelectionTests(unittest.TestCase):
+    """Only contracts with a valid value and enough traded volume are ranked."""
+
+    def setUp(self):
+        self.minimum = main.Decimal(20000000)
+
+    def snapshot(self, **overrides):
+        """Build one market summary record for the candidate selection."""
+        return main.MarketSnapshot(
+            symbol=overrides.pop("symbol", "BTCUSDT"),
+            tick_size=main.Decimal("0.00100000"),
+            last_price=overrides.pop("last_price", "64000.12"),
+            price_change_percent=overrides.pop("price_change_percent", "2.345"),
+            quote_volume=overrides.pop("quote_volume", "123456789.12"),
+            open_time=overrides.pop("open_time", 1796115600000),
+            close_time=overrides.pop("close_time", 1796119200000),
+        )
+
+    def select(self, *snapshots):
+        return main.select_ranking_candidates(snapshots, self.minimum)
+
+    # -- the volume threshold ---------------------------------------------
+
+    def test_a_volume_below_the_threshold_is_excluded(self):
+        candidates = self.select(self.snapshot(quote_volume="19999999.99"))
+        self.assertEqual(candidates, ())
+
+    def test_a_volume_exactly_at_the_threshold_is_accepted(self):
+        candidates = self.select(self.snapshot(quote_volume="20000000"))
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].quote_volume, main.Decimal("20000000"))
+
+    def test_a_volume_above_the_threshold_is_accepted(self):
+        candidates = self.select(self.snapshot(quote_volume="20000000.01"))
+        self.assertEqual(len(candidates), 1)
+
+    def test_the_threshold_is_compared_as_a_decimal(self):
+        # As a floating point number this value is exactly the threshold,
+        # so a float comparison would accept it. The decimal comparison keeps
+        # it below the threshold.
+        candidates = main.select_ranking_candidates(
+            [self.snapshot(quote_volume="19999999.999999999999")], self.minimum
+        )
+        self.assertEqual(candidates, ())
+
+    def test_a_volume_just_above_the_threshold_stays_accepted(self):
+        candidates = main.select_ranking_candidates(
+            [self.snapshot(quote_volume="20000000.000000000001")], self.minimum
+        )
+        self.assertEqual(len(candidates), 1)
+
+    # -- the traded value --------------------------------------------------
+
+    def test_a_zero_volume_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume="0")), ())
+
+    def test_a_negative_volume_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume="-1")), ())
+
+    def test_an_empty_volume_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume="")), ())
+
+    def test_a_malformed_volume_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume="not a number")), ())
+
+    def test_a_non_finite_volume_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume="NaN")), ())
+        self.assertEqual(self.select(self.snapshot(quote_volume="Infinity")), ())
+        self.assertEqual(self.select(self.snapshot(quote_volume="-Infinity")), ())
+
+    def test_a_volume_as_a_float_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume=20000000.5)), ())
+
+    def test_a_volume_as_a_boolean_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume=True)), ())
+
+    def test_a_missing_volume_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(quote_volume=None)), ())
+
+    # -- the last price ----------------------------------------------------
+
+    def test_a_zero_price_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(last_price="0")), ())
+
+    def test_a_negative_price_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(last_price="-1.5")), ())
+
+    def test_a_malformed_price_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(last_price="abc")), ())
+
+    def test_a_non_finite_price_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(last_price="NaN")), ())
+
+    def test_a_missing_price_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(last_price=None)), ())
+
+    # -- the price change --------------------------------------------------
+
+    def test_a_malformed_price_change_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(price_change_percent="x")), ())
+
+    def test_a_non_finite_price_change_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(price_change_percent="Infinity")), ())
+
+    def test_a_missing_price_change_is_excluded(self):
+        self.assertEqual(self.select(self.snapshot(price_change_percent=None)), ())
+
+    def test_a_zero_price_change_is_accepted(self):
+        candidates = self.select(self.snapshot(price_change_percent="0"))
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].price_change_percent, main.Decimal("0"))
+
+    def test_a_negative_price_change_is_accepted(self):
+        candidates = self.select(self.snapshot(price_change_percent="-12.5"))
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0].price_change_percent, main.Decimal("-12.5")
+        )
+
+    # -- the result --------------------------------------------------------
+
+    def test_the_candidate_keeps_the_unchanged_values(self):
+        candidates = self.select(self.snapshot())
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate.symbol, "BTCUSDT")
+        self.assertEqual(candidate.tick_size, main.Decimal("0.00100000"))
+        self.assertEqual(candidate.last_price, main.Decimal("64000.12"))
+        self.assertEqual(candidate.price_change_percent, main.Decimal("2.345"))
+        self.assertEqual(candidate.quote_volume, main.Decimal("123456789.12"))
+
+    def test_only_the_usable_contracts_remain(self):
+        candidates = self.select(
+            self.snapshot(symbol="A", quote_volume="20000000"),
+            self.snapshot(symbol="B", quote_volume="1"),
+            self.snapshot(symbol="C", last_price="0"),
+            self.snapshot(symbol="D", price_change_percent="x"),
+            self.snapshot(symbol="E", quote_volume="30000000"),
+        )
+        self.assertEqual([item.symbol for item in candidates], ["A", "E"])
+
+    def test_an_unusable_contract_never_cancels_the_round(self):
+        candidates = self.select(
+            self.snapshot(symbol="A", quote_volume="20000000"),
+            self.snapshot(symbol="B", quote_volume="not a number"),
+        )
+        self.assertEqual([item.symbol for item in candidates], ["A"])
+
+    def test_no_float_is_used_for_the_comparison(self):
+        candidates = main.select_ranking_candidates(
+            [self.snapshot(quote_volume="20000000.0000000000000000001")], self.minimum
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0].quote_volume, main.Decimal("20000000.0000000000000000001")
+        )
+
+    def test_the_values_are_decimals(self):
+        candidates = self.select(self.snapshot())
+        self.assertIsInstance(candidates[0].quote_volume, main.Decimal)
+        self.assertIsInstance(candidates[0].last_price, main.Decimal)
+        self.assertIsInstance(candidates[0].price_change_percent, main.Decimal)
+
+    def test_the_candidates_of_a_round_are_logged(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"serverTime": 1796119200000}),
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload=[ticker_entry()]),
+            ]
+        )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        setup = main.configure_logging(
+            settings, secrets, Path(directory.name) / "logs", console=False
+        )
+        self.addCleanup(setup.file_handler.close)
+        store = main.RuntimeStateStore(
+            path=Path(directory.name) / "state.json", state=main.RuntimeState()
+        )
+        main.write_state(Path(directory.name) / "state.json", store.state)
+        client = main.BinanceClient(
+            settings,
+            store,
+            setup.events,
+            session=session,
+            monotonic=lambda: 1000.0,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=settings,
+            secrets=secrets,
+            events=setup.events,
+            store=store,
+            binance=client,
+        )
+        main.run_once(context)
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+        content = (Path(directory.name) / "logs" / "market-monitor.log").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("filtered pairs", content)
+        self.assertIn("count=1", content)
+        self.assertIn("excluded=0", content)
+
+    def test_an_unusable_value_does_not_cancel_the_round(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload=[ticker_entry(quote_volume="not a number")]),
+            ]
+        )
+        settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        setup = main.configure_logging(
+            settings, secrets, Path(directory.name) / "logs", console=False
+        )
+        self.addCleanup(setup.file_handler.close)
+        store = main.RuntimeStateStore(
+            path=Path(directory.name) / "state.json", state=main.RuntimeState()
+        )
+        main.write_state(Path(directory.name) / "state.json", store.state)
+        client = main.BinanceClient(
+            settings,
+            store,
+            setup.events,
+            session=session,
+            monotonic=lambda: 1000.0,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=settings,
+            secrets=secrets,
+            events=setup.events,
+            store=store,
+            binance=client,
+        )
+        main.run_round(context, main.BinanceTime(1796119200000, 1000.0))
+        # The round sent both of its requests and was not cancelled by the
+        # unusable value of the single contract.
+        self.assertEqual(len(session.calls), 2)
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+        content = (Path(directory.name) / "logs" / "market-monitor.log").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("count=0", content)
+        self.assertIn("excluded=1", content)
+
+
 if __name__ == "__main__":
     unittest.main()

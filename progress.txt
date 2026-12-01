@@ -42,6 +42,9 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - The join with the market data is strict: every contract eligible under the same-round catalogue needs exactly one record, and a duplicated symbol cancels the round even when the repeated record belongs to a contract that was not eligible.
 - `main.MarketSnapshot` keeps the exchange values exactly as they arrived. The numeric rules belong to the validity step, so no parsing happens while the summary is joined.
 - `main.REQUEST_WEIGHTS` records the documented weight of every request of a round and `main.ROUND_REQUEST_WEIGHT` is their sum. The reviewed reference total is 42 weight units and has to be revalidated when Binance changes its limits.
+- Two failure levels are used in the pipeline. A round-level integrity problem raises a typed `BinanceError` and cancels the round; a per-pair problem removes that one contract from the ranking and leaves the round intact.
+- A market value is parsed with `main._parse_decimal_value()`, which returns `None` for an unusable value. A bool, a float, an empty text, a malformed text, and a non-finite value are all unusable. Never use a float for a traded value, a price, or a change.
+- The ranking candidates come from `main.select_ranking_candidates(snapshots, min_quote_volume)` and are carried in `main.RankingCandidate` as `Decimal` values. The threshold comparison is `>=`, so a value exactly at the limit is accepted.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -178,4 +181,22 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Gotchas encountered: a test that calls `main.run_round()` directly must supply the catalogue and the summary answers itself, because `run_round()` reads only the official time from its argument. A test that calls `main.run_once()` gets the time answer as well.
   - Useful context: `main.MarketSnapshot` carries the `tick_size` of its contract, so the display scale of the price is available without a second lookup of the catalogue.
   - Useful context: the request weights are recorded in one place. The live smoke test has to confirm the observed usage header against the reviewed total of 42 weight units.
+---
+
+## 2026-12-01 - TASK-009
+- Implemented the data validity and volume filtering: `main.RankingCandidate`, `main._parse_decimal_value()`, `main._candidate_of()`, and `main.select_ranking_candidates()`. The round now turns the market summary of the current round into the contracts that may be ranked.
+- A contract becomes a candidate when its quote volume is readable, positive, and at least `min_quote_volume_usdt`, its last price is readable and positive, and its price change is readable. The threshold comparison uses `>=`, so a value exactly at the threshold is accepted.
+- Every value is parsed with `decimal.Decimal` from an integer or a string only. A bool, a float, an empty text, a malformed text, and a non-finite value such as NaN or Infinity are unusable and remove that contract from the ranking.
+- An unusable per-pair value removes only its own contract. The round stays consistent, so a single unreadable record never cancels a check. The surviving count and the excluded count are both logged through `MonitorLogger.filtered_pair_count()`.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `CLAUDE.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.select_ranking_candidates(snapshots, min_quote_volume)` is a pure function over the market summary, so it can be covered without a client, exactly like `parse_exchange_info()` and `parse_market_snapshot()`.
+  - Patterns discovered: `main._parse_decimal_value()` returns `None` for an unusable value instead of raising. This is the pattern for a per-pair problem; a round-level problem raises a typed `BinanceError` and cancels the round instead.
+  - Patterns discovered: `main.RankingCandidate` carries `symbol`, `tick_size`, `last_price`, `price_change_percent`, and `quote_volume`, all as `Decimal`. TASK-011 ranks on `price_change_percent` and TASK-012 formats the rest.
+  - Gotchas encountered: `Decimal("NaN")` and `Decimal("Infinity")` parse without an exception, so the finiteness check has to be made explicitly after the conversion.
+  - Gotchas encountered: `Decimal("  20000000  ")` parses successfully, so the text is stripped before the conversion. An empty text is rejected explicitly.
+  - Gotchas encountered: a float that arrives in the payload has to be rejected before the conversion, because `Decimal(float)` is accepted by the standard library and would carry a binary rounding error into the threshold comparison.
+  - Gotchas encountered: a threshold comparison with `Decimal` on both sides is exact. The float value `19999999.999999999999` is below the threshold as a decimal but equal to it as a float, so the test proves the decimal path.
+  - Useful context: `MonitorLogger.filtered_pair_count()` now takes the surviving count and the excluded count. TASK-011 and TASK-012 do not change its signature.
+  - Useful context: `run_round()` still returns `EXIT_CODE_RUNTIME_FAILURE` because the freshness check, the ranking, the report, and the delivery are not in place yet.
 ---

@@ -706,9 +706,13 @@ class MonitorLogger:
         """Record how many contracts passed the eligibility filter."""
         self._write(logging.INFO, "eligible pairs", "count=%d" % count)
 
-    def filtered_pair_count(self, count: int) -> None:
+    def filtered_pair_count(self, count: int, excluded: int = 0) -> None:
         """Record how many contracts remained after the numeric filters."""
-        self._write(logging.INFO, "filtered pairs", "count=%d" % count)
+        self._write(
+            logging.INFO,
+            "filtered pairs",
+            "count=%d excluded=%d" % (count, excluded),
+        )
 
     def ranked_results(self, entries: Sequence[Dict[str, str]]) -> None:
         """Record the ranked contracts.
@@ -1679,6 +1683,97 @@ def fetch_market_snapshot(
 
 
 # ---------------------------------------------------------------------------
+# Ranking candidates
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RankingCandidate:
+    """One contract of the current round that passed the numeric filters.
+
+    The values are decimals, so the comparison with the volume threshold and
+    the ordering of the ranking are exact. Nothing is rounded here: the
+    rounding belongs to the report.
+    """
+
+    symbol: str
+    tick_size: Decimal
+    last_price: Decimal
+    price_change_percent: Decimal
+    quote_volume: Decimal
+
+
+def _parse_decimal_value(value: Any) -> Optional[Decimal]:
+    """Return value as a finite Decimal, or None when it is unusable.
+
+    A boolean, a floating point number, a missing value, an empty text, a
+    malformed text, and a non-finite value such as NaN or Infinity all return
+    None, so the caller can remove that contract from the ranking.
+    """
+    if isinstance(value, bool) or isinstance(value, float):
+        return None
+    if isinstance(value, int):
+        number = Decimal(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            return None
+    else:
+        return None
+    if not number.is_finite():
+        return None
+    return number
+
+
+def _candidate_of(snapshot: MarketSnapshot) -> Optional[RankingCandidate]:
+    """Return the candidate of one market record, or None when it is unusable.
+
+    A traded value that is zero or negative, and a last price that is zero or
+    negative, remove only their own contract from the ranking. The round
+    itself stays consistent, so an unusable value never cancels it.
+    """
+    volume = _parse_decimal_value(snapshot.quote_volume)
+    if volume is None or volume <= 0:
+        return None
+    price = _parse_decimal_value(snapshot.last_price)
+    if price is None or price <= 0:
+        return None
+    change = _parse_decimal_value(snapshot.price_change_percent)
+    if change is None:
+        return None
+    return RankingCandidate(
+        symbol=snapshot.symbol,
+        tick_size=snapshot.tick_size,
+        last_price=price,
+        price_change_percent=change,
+        quote_volume=volume,
+    )
+
+
+def select_ranking_candidates(
+    snapshots: Sequence[MarketSnapshot], min_quote_volume: Decimal
+) -> Tuple[RankingCandidate, ...]:
+    """Return the contracts of the round that can reach the ranking.
+
+    A contract becomes a candidate when its traded value is readable, positive,
+    and at least the configured minimum. A contract whose own numbers are
+    unusable is removed from the ranking; it never cancels the round.
+    """
+    candidates: List[RankingCandidate] = []
+    for snapshot in snapshots:
+        candidate = _candidate_of(snapshot)
+        if candidate is None:
+            continue
+        if candidate.quote_volume < min_quote_volume:
+            continue
+        candidates.append(candidate)
+    return tuple(candidates)
+
+
+# ---------------------------------------------------------------------------
 # Single-instance lock
 # ---------------------------------------------------------------------------
 
@@ -1932,12 +2027,17 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         )
         return EXIT_CODE_RUNTIME_FAILURE
 
-    # ponytail: the volume filter, the freshness check, the ranking, the
-    # report, and the delivery land with the later work items.
+    candidates = select_ranking_candidates(
+        snapshots, context.settings.min_quote_volume_usdt
+    )
+    context.events.filtered_pair_count(len(candidates), len(snapshots) - len(candidates))
+
+    # ponytail: the freshness check, the ranking, the report, and the
+    # delivery land with the later work items.
     context.events.info(
         "round pipeline unavailable",
-        "mode=%s market_rows=%d"
-        % ("once" if context.options.once else "routine", len(snapshots)),
+        "mode=%s market_rows=%d candidates=%d"
+        % ("once" if context.options.once else "routine", len(snapshots), len(candidates)),
     )
     return EXIT_CODE_RUNTIME_FAILURE
 

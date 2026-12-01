@@ -161,7 +161,7 @@
         "Unit tests cover the 20M boundary (below, equal, above), zero, negative, malformed, and non-finite values, invalid prices and percentage changes, and Decimal-only comparisons; tests pass."
       ],
       "priority": 9,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-004 and the numeric rules of US-006."
     },
     {

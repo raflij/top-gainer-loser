@@ -220,6 +220,32 @@ the `quoteVolume`, the `openTime`, and the `closeTime` of every eligible
 contract. The values are kept exactly as the exchange sent them, because the
 numeric rules belong to the validity step that follows.
 
+### The numeric filters and the ranking candidates
+
+Every market record is turned into a decimal before it is compared. Only a
+whole number or a text is accepted, exactly like the tick size of the
+catalogue. A boolean, a floating point number, an empty text, a malformed
+text, and a non-finite value such as NaN or Infinity are never usable, so no
+floating point arithmetic ever touches a traded value, a price, or a change.
+
+A contract becomes a ranking candidate when all of the following hold:
+
+* Its 24-hour quote volume is readable and greater than zero.
+* Its quote volume is at least the configured `min_quote_volume_usdt`. A value
+  exactly at the threshold is accepted.
+* Its last price is readable and greater than zero.
+* Its price change is readable. A change of zero and a negative change are
+  both normal values and are kept.
+
+A contract whose own numbers are unusable leaves the ranking, and only that
+contract. The round itself stays consistent, so a single unreadable record
+never cancels a whole check. The number of contracts that remain and the
+number that were removed are both written to the log.
+
+The traded value is the quote volume of the pair, expressed in USDT because
+only pairs that are quoted in USDT are monitored. The number of units of the
+underlying coin is never used as a substitute for it.
+
 ### The activity log
 
 Every run writes to `logs/market-monitor.log`. The folder is created on first
@@ -313,8 +339,8 @@ records the shutdown.
 The program structure, settings validation, the secrets loader, the runtime
 state store, the activity log, the startup sequence, the single-instance lock,
 the exit codes, the Binance request client, the official server time with the
-hourly schedule, the contract catalogue with its eligibility filter, and the
-full market summary in a single request described here are in place. The
-volume filter, the freshness check, the ranking, the report, the Telegram
-delivery, and the deployment runbook are delivered by the remaining scheduled
-work items.
+hourly schedule, the contract catalogue with its eligibility filter, the full
+market summary in a single request, and the numeric filters that decide which
+contracts may be ranked described here are in place. The freshness check, the
+ranking, the report, the Telegram delivery, and the deployment runbook are
+delivered by the remaining scheduled work items.
