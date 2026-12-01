@@ -127,7 +127,7 @@
         "Unit tests in tests/test_analysis_validator.py cover schema/extra-field rejection, null rules (empty group vs replacement lock), group membership, numeric/bool/string rejection, exact tickSize, LONG/SHORT ordering, R:R calculations and target flags, stepSize round-down, minQty/maxQty/MIN_NOTIONAL checks, 1-entry vs 2-entry weighted average, and null reference margin."
       ],
       "priority": 7,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {

@@ -67,3 +67,13 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
   - `json.loads(..., parse_constant=...)` is needed alongside `object_pairs_hook` and `parse_float=Decimal` because Python's `json.loads` accepts `NaN`, `Infinity`, and `-Infinity` by default.
   - `build_replacement_prompt` instructs the model to return `null` for the locked direction so US-007's validator can distinguish unrequested/locked directions from invalid omissions.
 ---
+
+## 2026-12-01 - US-007
+- Implemented `analyzer/analysis_validator.py` with `validate_ai_output`, `AnalysisValidationError`, `EntryEvaluation`, `AllocationSimulation`, `ValidatedCandidate`, and `ValidatedAnalysisOutput`.
+- Enforced strict root/candidate schema, null-direction rules (`empty_valid_group` and `direction_not_requested`), group membership, excluded/identical symbol rejection, finite positive JSON-number `Decimal` parsing, exact `PRICE_FILTER.tickSize` alignment, LONG/SHORT price ordering against `last_price`, gross R:R calculation with `'MEMENUHI'` / `'DI BAWAH TARGET'` tagging, and optional `reference_margin_total_usdt` allocation/quantity/weighted-average simulation.
+- Added unit tests in `tests/test_analysis_validator.py` (9 tests covering 2-entry allocation & combined R:R, null reference margin, 1-entry 100% notional & `minQty`/`MIN_NOTIONAL` warnings, below-target R:R warnings, schema/extra-field rejection, null rules, group/identical/excluded symbols, bool/string/float/tickSize rejection, and LONG/SHORT price ordering).
+- Files changed: `analyzer/analysis_validator.py`, `tests/test_analysis_validator.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - `AnalysisValidationError.errors` stores a tuple of concrete error strings that `orchestrator.py` (US-009) can pass directly to `build_repair_prompt(..., validation_errors=exc.errors)`.
+  - High-precision `localcontext(prec=50)` avoids `InvalidOperation` or precision loss during `Decimal` modulo `tickSize` and `stepSize` round-down checks.
+---
