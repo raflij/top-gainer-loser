@@ -45,6 +45,11 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - Two failure levels are used in the pipeline. A round-level integrity problem raises a typed `BinanceError` and cancels the round; a per-pair problem removes that one contract from the ranking and leaves the round intact.
 - A market value is parsed with `main._parse_decimal_value()`, which returns `None` for an unusable value. A bool, a float, an empty text, a malformed text, and a non-finite value are all unusable. Never use a float for a traded value, a price, or a change.
 - The ranking candidates come from `main.select_ranking_candidates(snapshots, min_quote_volume)` and are carried in `main.RankingCandidate` as `Decimal` values. The threshold comparison is `>=`, so a value exactly at the limit is accepted.
+- The market summary result carries the moment the answer arrived: `main.fetch_market_snapshot()` returns a `main.MarketSnapshotResult` with the joined snapshots and `received_monotonic`. The freshness check anchors its estimate on that moment, so the pipeline must not recompute it from the raw server time of the round.
+- The freshness check is `main.check_snapshot_freshness(snapshots, candidates, estimate_ms, max_age_minutes)`. It inspects the ranking candidates only, so a quiet contract with an old close time never cancels a round.
+- The age of a candidate is `estimate_ms - closeTime` and must satisfy `-CLOCK_SKEW_TOLERANCE_MS <= age_ms <= max_data_age_minutes * 60 * 1000`. The tolerance is a code constant, the limit is a setting.
+- `openTime` and `closeTime` must be non-negative integer milliseconds with `openTime <= closeTime`. A bool, a float, a text, a missing value, and a negative number cancel the round with `main.FreshnessError`.
+- `main.SnapshotFreshness` records the smallest, the largest, and the median age of the candidates. The median uses `statistics.median`, so the middle of an even number of ages is the mean of the two middle values.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -200,3 +205,20 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Useful context: `MonitorLogger.filtered_pair_count()` now takes the surviving count and the excluded count. TASK-011 and TASK-012 do not change its signature.
   - Useful context: `run_round()` still returns `EXIT_CODE_RUNTIME_FAILURE` because the freshness check, the ranking, the report, and the delivery are not in place yet.
 ---
+
+## 2026-12-01 - TASK-010
+- Implemented the snapshot freshness check: `main.MarketSnapshotResult`, `main.FreshnessError`, `main.SnapshotFreshness`, `main._parse_market_timestamp()`, and `main.check_snapshot_freshness()`. The round now rejects a market summary that is too old or too far in the future before anything can be ranked.
+- `main.fetch_market_snapshot()` returns the joined snapshots together with the moment the answer arrived. That moment anchors the estimate of the Binance time, which is the server time of the round plus the monotonic time that passed since the summary arrived. The wall clock of the computer is never read.
+- Only the ranking candidates are checked. A contract that the volume filter removed never reaches the freshness check, so a quiet contract with an old close time never cancels a round.
+- A candidate is accepted only when its open time and close time are non-negative whole milliseconds with `openTime <= closeTime`, and its age lies between `-CLOCK_SKEW_TOLERANCE_MS` and `max_data_age_minutes * 60 * 1000`. An unusable timestamp, an age beyond the bound, and an age beyond the future tolerance cancel the whole round.
+- The smallest, the largest, and the median age of the candidates are written to the log of every round through `MonitorLogger.snapshot_freshness()`, so the real behaviour of the close time of the exchange can be reviewed during the live smoke test.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `CLAUDE.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.check_snapshot_freshness(snapshots, candidates, estimate_ms, max_age_minutes)` is a pure function over the joined summary and the candidates, so it can be covered without a client, exactly like `parse_exchange_info()` and `select_ranking_candidates()`.
+  - Patterns discovered: the fetch wrapper now returns a result object instead of a bare tuple, because the freshness check needs the moment the answer arrived. The pipeline reads `summary.snapshots` and `summary.received_monotonic`.
+  - Patterns discovered: `main.BinanceTime.estimate_ms(monotonic_now)` is anchored at the moment an answer arrived, so the freshness estimate is `binance_time.estimate_ms(summary.received_monotonic)` and never the raw server time of the round.
+  - Gotchas encountered: the age of a candidate is `estimate - closeTime`, so a close time equal to the estimate gives an age of zero and a close time in the future gives a negative age. The future tolerance therefore guards the lower bound of the age, not its upper bound.
+  - Gotchas encountered: the estimate grows with the monotonic time, so the same ticker record yields different ages in two rounds. A test that expects a fixed age has to fix the moment the official time was received as well as the moment the summary arrived.
+  - Gotchas encountered: on Windows the log file cannot be removed while the rotating handler still holds it. The test has to close the handler before the temporary folder is cleaned up, or the cleanup fails with a permission error.
+  - Useful context: TASK-011 ranks the candidates and TASK-012 formats them. The candidate list that leaves `run_round()` is already free of stale and unusable records.
+  - Useful context: the live smoke test still has to confirm that the observed close times of the exchange stay inside the one second tolerance, and that the recorded median age matches the real behaviour.

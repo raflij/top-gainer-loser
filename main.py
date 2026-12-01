@@ -16,6 +16,7 @@ import logging.handlers
 import os
 import re
 import signal
+import statistics
 import sys
 import tempfile
 import time
@@ -712,6 +713,24 @@ class MonitorLogger:
             logging.INFO,
             "filtered pairs",
             "count=%d excluded=%d" % (count, excluded),
+        )
+
+    def snapshot_freshness(self, freshness: "SnapshotFreshness") -> None:
+        """Record the age of the market summary of the candidates.
+
+        The smallest, the largest, and the median age are recorded for every
+        round, so the real behaviour of the close time of the exchange can be
+        reviewed during the live smoke test.
+        """
+        self._write(
+            logging.INFO,
+            "snapshot freshness",
+            "min_age_ms=%d max_age_ms=%d median_age_ms=%.0f"
+            % (
+                freshness.minimum_age_ms,
+                freshness.maximum_age_ms,
+                freshness.median_age_ms,
+            ),
         )
 
     def ranked_results(self, entries: Sequence[Dict[str, str]]) -> None:
@@ -1616,6 +1635,18 @@ class MarketSnapshot:
     close_time: Any
 
 
+@dataclass(frozen=True)
+class MarketSnapshotResult:
+    """The market summary of a round and the moment its answer arrived.
+
+    The moment anchors the estimate of the Binance time that the freshness
+    check compares the close time of the summary with.
+    """
+
+    snapshots: Tuple[MarketSnapshot, ...]
+    received_monotonic: float
+
+
 def parse_market_snapshot(
     payload: Any, contracts: Sequence[EligibleContract]
 ) -> Tuple[MarketSnapshot, ...]:
@@ -1667,19 +1698,26 @@ def parse_market_snapshot(
 
 def fetch_market_snapshot(
     client: BinanceClient, contracts: Sequence[EligibleContract]
-) -> Tuple[MarketSnapshot, ...]:
+) -> MarketSnapshotResult:
     """Fetch the full 24 hour summary and join it with the catalogue.
 
     One request without a symbol parameter returns the summary of the whole
     market, so no contract is fetched on its own. An unusable answer cancels
     the round, so no later request of that round is sent.
+
+    The moment the answer arrived is carried along, because the freshness
+    check compares the summary with the estimate of the Binance time taken
+    at that very moment.
     """
     response = client.get(TICKER_24H_ENDPOINT)
     try:
-        return parse_market_snapshot(response.payload, contracts)
+        snapshots = parse_market_snapshot(response.payload, contracts)
     except MarketDataError as error:
         client.cancel_round(error)
         raise
+    return MarketSnapshotResult(
+        snapshots=snapshots, received_monotonic=response.received_monotonic
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1771,6 +1809,114 @@ def select_ranking_candidates(
             continue
         candidates.append(candidate)
     return tuple(candidates)
+
+
+# ---------------------------------------------------------------------------
+# Snapshot freshness
+# ---------------------------------------------------------------------------
+
+
+class FreshnessError(BinanceError):
+    """The market summary of the candidates does not satisfy the freshness bound.
+
+    The round is cancelled. An unusable timestamp cannot be checked safely,
+    and a summary that is too old or too far in the future must never reach
+    the report.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class SnapshotFreshness:
+    """The observed age of the candidates of one round, in milliseconds.
+
+    The values are recorded for every round so the real behaviour of the
+    close time of the exchange can be reviewed during the live smoke test.
+    """
+
+    minimum_age_ms: int
+    maximum_age_ms: int
+    median_age_ms: float
+
+
+def _parse_market_timestamp(value: Any) -> Optional[int]:
+    """Return value as a millisecond timestamp, or None when it is unusable.
+
+    Only a non-negative whole number is accepted. A boolean, a float, a text,
+    and a missing value are all invalid, because the age of a summary cannot
+    be computed from them.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def check_snapshot_freshness(
+    snapshots: Sequence[MarketSnapshot],
+    candidates: Sequence[RankingCandidate],
+    estimate_ms: int,
+    max_age_minutes: int,
+) -> SnapshotFreshness:
+    """Check the age of the market summary of the ranking candidates.
+
+    The age of a candidate is the estimated Binance time of the round minus
+    the close time of its market record. The estimate is the server time of
+    the round plus the monotonic time that passed until the market summary
+    answer arrived, so the wall clock of the computer is never read.
+
+    An unusable timestamp on a candidate, an age beyond the configured bound,
+    and an age beyond the future tolerance all cancel the round. A contract
+    that is not a candidate is never checked, so a quiet contract with an old
+    close time never cancels a check.
+    """
+    bound_ms = max_age_minutes * 60 * 1000
+    records = {snapshot.symbol: snapshot for snapshot in snapshots}
+    ages: List[int] = []
+
+    for candidate in candidates:
+        snapshot = records.get(candidate.symbol)
+        if snapshot is None:
+            raise FreshnessError(
+                "snapshot_missing_record", "symbol=%s" % candidate.symbol
+            )
+        open_time = _parse_market_timestamp(snapshot.open_time)
+        close_time = _parse_market_timestamp(snapshot.close_time)
+        if open_time is None or close_time is None:
+            raise FreshnessError(
+                "snapshot_invalid_timestamp", "symbol=%s" % candidate.symbol
+            )
+        if open_time > close_time:
+            raise FreshnessError(
+                "snapshot_invalid_timestamp", "symbol=%s" % candidate.symbol
+            )
+        age_ms = estimate_ms - close_time
+        if age_ms > bound_ms:
+            raise FreshnessError(
+                "snapshot_data_too_old",
+                "symbol=%s age_ms=%d bound_ms=%d" % (candidate.symbol, age_ms, bound_ms),
+            )
+        if age_ms < -CLOCK_SKEW_TOLERANCE_MS:
+            raise FreshnessError(
+                "snapshot_data_in_future",
+                "symbol=%s age_ms=%d" % (candidate.symbol, age_ms),
+            )
+        ages.append(age_ms)
+
+    if not ages:
+        return SnapshotFreshness(
+            minimum_age_ms=0, maximum_age_ms=0, median_age_ms=0.0
+        )
+    return SnapshotFreshness(
+        minimum_age_ms=min(ages),
+        maximum_age_ms=max(ages),
+        median_age_ms=float(statistics.median(ages)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2017,7 +2163,7 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
     context.events.eligible_pair_count(len(contracts))
 
     try:
-        snapshots = fetch_market_snapshot(context.binance, contracts)
+        summary = fetch_market_snapshot(context.binance, contracts)
     except BinanceHalt:
         raise
     except BinanceError as error:
@@ -2027,13 +2173,36 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         )
         return EXIT_CODE_RUNTIME_FAILURE
 
+    snapshots = summary.snapshots
     candidates = select_ranking_candidates(
         snapshots, context.settings.min_quote_volume_usdt
     )
     context.events.filtered_pair_count(len(candidates), len(snapshots) - len(candidates))
 
-    # ponytail: the freshness check, the ranking, the report, and the
-    # delivery land with the later work items.
+    # The estimate of the Binance time is taken at the moment the market
+    # summary answer arrived, so the close time of the summary is compared
+    # with the newest known official time, never with the raw server time of
+    # the round and never with the wall clock of the computer.
+    estimate_ms = binance_time.estimate_ms(summary.received_monotonic)
+    try:
+        freshness = check_snapshot_freshness(
+            snapshots,
+            candidates,
+            estimate_ms,
+            context.settings.max_data_age_minutes,
+        )
+    except FreshnessError as error:
+        context.binance.cancel_round(error)
+        context.events.cancellation(
+            "market_summary_stale",
+            "reason=%s" % error.reason,
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    context.events.snapshot_freshness(freshness)
+
+    # ponytail: the ranking, the report, and the delivery land with the later
+    # work items.
     context.events.info(
         "round pipeline unavailable",
         "mode=%s market_rows=%d candidates=%d"

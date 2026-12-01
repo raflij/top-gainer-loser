@@ -3556,5 +3556,407 @@ class CandidateSelectionTests(unittest.TestCase):
         self.assertIn("excluded=1", content)
 
 
+class SnapshotFreshnessTests(unittest.TestCase):
+    """The market summary of the candidates must satisfy the freshness bound."""
+
+    # 2026-12-01T10:00:00Z in milliseconds.
+    ESTIMATE_MS = 1796119200000
+
+    def setUp(self):
+        self.minimum = main.Decimal(20000000)
+
+    def snapshot(self, symbol="BTCUSDT", open_time=None, close_time=None, **overrides):
+        """Build one market summary record for the freshness check."""
+        if open_time is None:
+            open_time = self.ESTIMATE_MS - 3600000
+        if close_time is None:
+            close_time = self.ESTIMATE_MS
+        return main.MarketSnapshot(
+            symbol=symbol,
+            tick_size=main.Decimal("0.00100000"),
+            last_price=overrides.pop("last_price", "64000.12"),
+            price_change_percent=overrides.pop("price_change_percent", "2.345"),
+            quote_volume=overrides.pop("quote_volume", "123456789.12"),
+            open_time=open_time,
+            close_time=close_time,
+        )
+
+    def candidates(self, *snapshots):
+        return main.select_ranking_candidates(snapshots, self.minimum)
+
+    def check(self, snapshots, candidates, estimate_ms=None, max_age_minutes=5):
+        return main.check_snapshot_freshness(
+            snapshots,
+            candidates,
+            self.ESTIMATE_MS if estimate_ms is None else estimate_ms,
+            max_age_minutes,
+        )
+
+    # -- the bound ---------------------------------------------------------
+
+    def test_an_age_exactly_at_the_bound_is_accepted(self):
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS - 300000)]
+        freshness = self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(freshness.maximum_age_ms, 300000)
+
+    def test_an_age_just_over_the_bound_cancels_the_round(self):
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS - 300001)]
+        with self.assertRaises(main.FreshnessError) as caught:
+            self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(caught.exception.reason, "snapshot_data_too_old")
+
+    def test_the_bound_follows_the_configured_limit(self):
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS - 60001)]
+        with self.assertRaises(main.FreshnessError):
+            self.check(snapshots, self.candidates(*snapshots), max_age_minutes=1)
+        freshness = self.check(
+            snapshots, self.candidates(*snapshots), max_age_minutes=5
+        )
+        self.assertEqual(freshness.maximum_age_ms, 60001)
+
+    def test_the_bound_is_the_configured_number_of_minutes(self):
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS - 120001)]
+        with self.assertRaises(main.FreshnessError):
+            self.check(snapshots, self.candidates(*snapshots), max_age_minutes=2)
+        freshness = self.check(
+            snapshots, self.candidates(*snapshots), max_age_minutes=3
+        )
+        self.assertEqual(freshness.maximum_age_ms, 120001)
+
+    # -- the future tolerance ----------------------------------------------
+
+    def test_a_close_time_inside_the_future_tolerance_is_accepted(self):
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS + 1000)]
+        freshness = self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(freshness.minimum_age_ms, -1000)
+
+    def test_a_close_time_beyond_the_future_tolerance_cancels_the_round(self):
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS + 1001)]
+        with self.assertRaises(main.FreshnessError) as caught:
+            self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(caught.exception.reason, "snapshot_data_in_future")
+
+    def test_the_future_tolerance_is_a_code_constant(self):
+        self.assertEqual(main.CLOCK_SKEW_TOLERANCE_MS, 1000)
+
+    # -- the timestamps ----------------------------------------------------
+
+    def test_a_missing_open_time_cancels_the_round(self):
+        snapshots = [self.snapshot(open_time=None)]
+        snapshots[0] = main.MarketSnapshot(
+            symbol="BTCUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=None,
+            close_time=self.ESTIMATE_MS,
+        )
+        with self.assertRaises(main.FreshnessError) as caught:
+            self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(caught.exception.reason, "snapshot_invalid_timestamp")
+
+    def test_a_missing_close_time_cancels_the_round(self):
+        snapshot = main.MarketSnapshot(
+            symbol="BTCUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=self.ESTIMATE_MS - 3600000,
+            close_time=None,
+        )
+        with self.assertRaises(main.FreshnessError) as caught:
+            self.check([snapshot], self.candidates(snapshot))
+        self.assertEqual(caught.exception.reason, "snapshot_invalid_timestamp")
+
+    def test_a_boolean_timestamp_cancels_the_round(self):
+        snapshot = main.MarketSnapshot(
+            symbol="BTCUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=self.ESTIMATE_MS - 3600000,
+            close_time=True,
+        )
+        with self.assertRaises(main.FreshnessError):
+            self.check([snapshot], self.candidates(snapshot))
+
+    def test_a_float_timestamp_cancels_the_round(self):
+        snapshot = main.MarketSnapshot(
+            symbol="BTCUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=self.ESTIMATE_MS - 3600000,
+            close_time=float(self.ESTIMATE_MS),
+        )
+        with self.assertRaises(main.FreshnessError):
+            self.check([snapshot], self.candidates(snapshot))
+
+    def test_a_text_timestamp_cancels_the_round(self):
+        snapshot = main.MarketSnapshot(
+            symbol="BTCUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=self.ESTIMATE_MS - 3600000,
+            close_time=str(self.ESTIMATE_MS),
+        )
+        with self.assertRaises(main.FreshnessError):
+            self.check([snapshot], self.candidates(snapshot))
+
+    def test_a_negative_timestamp_cancels_the_round(self):
+        snapshot = main.MarketSnapshot(
+            symbol="BTCUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=-1,
+            close_time=self.ESTIMATE_MS,
+        )
+        with self.assertRaises(main.FreshnessError):
+            self.check([snapshot], self.candidates(snapshot))
+
+    def test_an_open_time_after_the_close_time_cancels_the_round(self):
+        snapshot = self.snapshot(
+            open_time=self.ESTIMATE_MS + 1, close_time=self.ESTIMATE_MS
+        )
+        with self.assertRaises(main.FreshnessError) as caught:
+            self.check([snapshot], self.candidates(snapshot))
+        self.assertEqual(caught.exception.reason, "snapshot_invalid_timestamp")
+
+    def test_an_open_time_equal_to_the_close_time_is_accepted(self):
+        snapshot = self.snapshot(
+            open_time=self.ESTIMATE_MS, close_time=self.ESTIMATE_MS
+        )
+        freshness = self.check([snapshot], self.candidates(snapshot))
+        self.assertEqual(freshness.maximum_age_ms, 0)
+
+    # -- the scope ---------------------------------------------------------
+
+    def test_a_stale_contract_that_is_not_a_candidate_does_not_cancel_the_round(self):
+        fresh = self.snapshot(symbol="BTCUSDT", close_time=self.ESTIMATE_MS)
+        stale = self.snapshot(
+            symbol="ETHUSDT",
+            close_time=self.ESTIMATE_MS - 3600000,
+            quote_volume="1",
+        )
+        snapshots = [fresh, stale]
+        candidates = self.candidates(fresh, stale)
+        # The stale record is removed by the volume filter, so it is not a
+        # candidate and never reaches the freshness check.
+        self.assertEqual([item.symbol for item in candidates], ["BTCUSDT"])
+        freshness = self.check(snapshots, candidates)
+        self.assertEqual(freshness.maximum_age_ms, 0)
+
+    def test_only_the_candidates_are_checked(self):
+        fresh = self.snapshot(symbol="BTCUSDT", close_time=self.ESTIMATE_MS)
+        invalid = main.MarketSnapshot(
+            symbol="ETHUSDT",
+            tick_size=main.Decimal("0.00100000"),
+            last_price="64000.12",
+            price_change_percent="2.345",
+            quote_volume="123456789.12",
+            open_time=None,
+            close_time=None,
+        )
+        candidates = self.candidates(fresh)
+        freshness = self.check([fresh, invalid], candidates)
+        self.assertEqual(freshness.maximum_age_ms, 0)
+
+    # -- the recorded ages -------------------------------------------------
+
+    def test_the_smallest_the_largest_and_the_median_age_are_recorded(self):
+        snapshots = [
+            self.snapshot(symbol="A", close_time=self.ESTIMATE_MS - 1000),
+            self.snapshot(symbol="B", close_time=self.ESTIMATE_MS - 2000),
+            self.snapshot(symbol="C", close_time=self.ESTIMATE_MS - 3000),
+        ]
+        freshness = self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(freshness.minimum_age_ms, 1000)
+        self.assertEqual(freshness.maximum_age_ms, 3000)
+        self.assertEqual(freshness.median_age_ms, 2000.0)
+
+    def test_the_median_of_an_even_number_of_ages_is_the_middle(self):
+        snapshots = [
+            self.snapshot(symbol="A", close_time=self.ESTIMATE_MS - 1000),
+            self.snapshot(symbol="B", close_time=self.ESTIMATE_MS - 2000),
+            self.snapshot(symbol="C", close_time=self.ESTIMATE_MS - 3000),
+            self.snapshot(symbol="D", close_time=self.ESTIMATE_MS - 4000),
+        ]
+        freshness = self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(freshness.median_age_ms, 2500.0)
+
+    # -- the estimate ------------------------------------------------------
+
+    def test_the_wall_clock_of_the_computer_is_never_read(self):
+        original = main.datetime
+        main.datetime = NoWallClock
+        self.addCleanup(lambda: setattr(main, "datetime", original))
+        snapshots = [self.snapshot(close_time=self.ESTIMATE_MS)]
+        freshness = self.check(snapshots, self.candidates(*snapshots))
+        self.assertEqual(freshness.maximum_age_ms, 0)
+
+    def test_the_estimate_is_the_server_time_plus_the_monotonic_time(self):
+        current = main.BinanceTime(server_time_ms=1000, received_monotonic=100.0)
+        snapshots = [self.snapshot(open_time=0, close_time=1000)]
+        candidates = self.candidates(*snapshots)
+        freshness = main.check_snapshot_freshness(
+            snapshots, candidates, current.estimate_ms(100.5), 5
+        )
+        self.assertEqual(freshness.maximum_age_ms, 500)
+
+
+class FreshnessInTheRoundTests(unittest.TestCase):
+    """The round checks the freshness of the summary of the current round."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.store = main.RuntimeStateStore(
+            path=self.directory / "state.json", state=main.RuntimeState()
+        )
+        main.write_state(self.directory / "state.json", self.store.state)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def round_with(
+        self,
+        *entries,
+        server_time=1796119200000,
+        monotonic=1000.0,
+        time_received_monotonic=None,
+    ):
+        """Run one round against the given ticker records.
+
+        ``time_received_monotonic`` is the moment the official time of the
+        round was received. It is earlier than the moment the market summary
+        arrives, exactly like in a real round.
+        """
+        session = FakeSession(
+            [
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+                FakeResponse(payload=list(entries)),
+            ]
+        )
+        client = main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=lambda: monotonic,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        code = main.run_round(
+            context,
+            main.BinanceTime(
+                server_time,
+                monotonic if time_received_monotonic is None else time_received_monotonic,
+            ),
+        )
+        return code, session
+
+    def log_content(self):
+        self.remove_handlers()
+        return (self.directory / "logs" / "market-monitor.log").read_text(
+            encoding="utf-8"
+        )
+
+    def test_a_fresh_summary_passes_the_check(self):
+        code, session = self.round_with(
+            ticker_entry(close_time=1796119200000)
+        )
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(code, main.EXIT_CODE_RUNTIME_FAILURE)
+        content = self.log_content()
+        self.assertIn("snapshot freshness", content)
+        self.assertIn("min_age_ms=0", content)
+
+    def test_a_stale_summary_cancels_the_round(self):
+        code, session = self.round_with(
+            ticker_entry(close_time=1796119200000 - 300001)
+        )
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(code, main.EXIT_CODE_RUNTIME_FAILURE)
+        content = self.log_content()
+        self.assertIn("round cancelled", content)
+        self.assertIn("snapshot_data_too_old", content)
+
+    def test_an_unreadable_timestamp_cancels_the_round(self):
+        code, session = self.round_with(ticker_entry(close_time=None))
+        self.assertEqual(code, main.EXIT_CODE_RUNTIME_FAILURE)
+        content = self.log_content()
+        self.assertIn("snapshot_invalid_timestamp", content)
+
+    def test_a_summary_in_the_future_cancels_the_round(self):
+        code, session = self.round_with(
+            ticker_entry(close_time=1796119200000 + 1001)
+        )
+        content = self.log_content()
+        self.assertIn("snapshot_data_in_future", content)
+
+    def test_the_estimate_uses_the_moment_the_summary_arrived(self):
+        # The official time was received one second of monotonic time before
+        # the market summary arrived, so the estimate is one second newer
+        # than the server time and a close time equal to the server time is
+        # already one second in the past.
+        code, session = self.round_with(
+            ticker_entry(close_time=1796119200000),
+            time_received_monotonic=999.0,
+        )
+        content = self.log_content()
+        self.assertIn("min_age_ms=1000", content)
+
+    def test_the_estimate_grows_with_the_elapsed_monotonic_time(self):
+        # The official time was received two seconds of monotonic time before
+        # the market summary arrived, so the estimate is two seconds newer
+        # than the server time.
+        code, session = self.round_with(
+            ticker_entry(close_time=1796119200000),
+            time_received_monotonic=998.0,
+        )
+        content = self.log_content()
+        self.assertIn("min_age_ms=2000", content)
+
+
 if __name__ == "__main__":
     unittest.main()

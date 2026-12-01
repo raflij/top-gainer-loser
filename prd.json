@@ -179,7 +179,7 @@
         "Unit tests cover an age exactly at the bound, just over the bound, a closeTime inside and beyond the future tolerance, unreadable or invalid timestamps, a stale non-candidate that must not cancel the round, configurable limits, and proof that the local wall clock is not used; tests pass."
       ],
       "priority": 10,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-005 (revised scope and reference time); supports FR-13 and FR-41. Live smoke test must confirm the observed closeTime vs serverTime distribution."
     },
     {

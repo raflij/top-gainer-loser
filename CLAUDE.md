@@ -127,6 +127,28 @@ raises `main.ContractListError` for every unusable answer.
 - The threshold comparison is `>=` with a `Decimal` on both sides. A value
   exactly at `min_quote_volume_usdt` is accepted.
 
+## Snapshot freshness
+
+- `main.fetch_market_snapshot()` returns a `main.MarketSnapshotResult`, which
+  carries the joined snapshots and the moment the summary answer arrived. The
+  moment is what anchors the estimate of the Binance time for the freshness
+  check, so the pipeline must not recompute it from the raw server time.
+- The freshness check is `main.check_snapshot_freshness(snapshots, candidates,
+  estimate_ms, max_age_minutes)`. It only inspects the ranking candidates, so
+  a quiet contract with an old close time never cancels a round.
+- The estimate is `binance_time.estimate_ms(summary.received_monotonic)`: the
+  server time of the round plus the monotonic time that passed since the
+  summary arrived. The wall clock of the computer is never read.
+- The age of a candidate is `estimate_ms - closeTime`. It must satisfy
+  `-CLOCK_SKEW_TOLERANCE_MS <= age_ms <= max_data_age_minutes * 60 * 1000`.
+  The tolerance is a code constant; the limit is a setting.
+- `openTime` and `closeTime` must be non-negative integer milliseconds with
+  `openTime <= closeTime`. Anything else cancels the round with
+  `main.FreshnessError`.
+- `main.SnapshotFreshness` records the smallest, the largest, and the median
+  age of the candidates. The median uses `statistics.median`, so the middle of
+  an even number of ages is the mean of the two middle values.
+
 ## Startup order
 
 `main.start()` holds the fixed sequence: version guard, settings, secrets,

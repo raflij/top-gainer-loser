@@ -242,6 +242,39 @@ contract. The round itself stays consistent, so a single unreadable record
 never cancels a whole check. The number of contracts that remain and the
 number that were removed are both written to the log.
 
+### The freshness of the market summary
+
+The ranking candidates are checked against the freshness limit before they
+can be ranked. The age of a candidate is the estimated Binance time of the
+round minus the close time of its market record. The estimate is the official
+server time of the round plus the monotonic time that passed until the market
+summary answer arrived, so the wall clock of the computer is never read.
+
+A candidate is accepted only when all of the following hold:
+
+* Its open time and its close time are whole millisecond numbers that are not
+  negative, and the open time is not later than the close time.
+* Its age is at most the configured `max_data_age_minutes`, five minutes by
+  default.
+* Its age is not more than one second in the future. That one second is a
+  code constant and not a setting. It exists because the official time is
+  read before the market summary, so a valid close time can legitimately be a
+  little newer than the server time of the round.
+
+An unusable timestamp on a candidate, an age beyond the limit, and an age
+beyond the future tolerance all cancel the whole round, because the freshness
+of the data cannot be established safely. A contract that is not a ranking
+candidate is never checked, so a quiet contract with an old close time never
+cancels a check.
+
+The smallest, the largest, and the median age of the candidates are written
+to the log of every round, so the real behaviour of the exchange can be
+reviewed during the live smoke test.
+
+This check compares the close time of the market summary with the estimated
+Binance time. It is not proof that the last trade of every contract happened
+within the last five minutes.
+
 The traded value is the quote volume of the pair, expressed in USDT because
 only pairs that are quoted in USDT are monitored. The number of units of the
 underlying coin is never used as a substitute for it.
@@ -340,7 +373,8 @@ The program structure, settings validation, the secrets loader, the runtime
 state store, the activity log, the startup sequence, the single-instance lock,
 the exit codes, the Binance request client, the official server time with the
 hourly schedule, the contract catalogue with its eligibility filter, the full
-market summary in a single request, and the numeric filters that decide which
-contracts may be ranked described here are in place. The freshness check, the
+market summary in a single request, the numeric filters that decide which
+contracts may be ranked, and the freshness bound that decides whether the
+summary of those candidates is recent enough described here are in place. The
 ranking, the report, the Telegram delivery, and the deployment runbook are
 delivered by the remaining scheduled work items.
