@@ -300,6 +300,57 @@ The traded value is the quote volume of the pair, expressed in USDT because
 only pairs that are quoted in USDT are monitored. The number of units of the
 underlying coin is never used as a substitute for it.
 
+### The report
+
+A fully successful round produces exactly one plain-text message. It carries
+no markup, so Telegram needs no formatting mode, and it never exceeds the
+documented Telegram limit of 4,096 characters. A message that would exceed
+that limit is not shortened and not split into several messages. The round is
+cancelled instead and the reason is written to the log, so no partial report
+is ever sent.
+
+The layout is fixed:
+
+```text
+LAPORAN PASAR FUTURES BINANCE
+01 Desember 2026 | 00:00 UTC
+
+5 TERKUAT
+1. SYMBOL | +2.3% | Harga: 64000.120 USDT | Volume 24J: 123,456,789.12 USDT
+...
+
+5 TERLEMAH
+1. SYMBOL | -3.2% | Harga: 64000.120 USDT | Volume 24J: 123,456,789.12 USDT
+...
+
+Catatan: Peringkat menggambarkan perubahan harga 24 jam, bukan prediksi arah harga berikutnya.
+```
+
+The time in the second line is the official Binance server time of the round
+cut to the minute. The month name comes from a fixed Indonesian mapping, so
+the report reads the same on every machine regardless of the language of the
+operating system.
+
+The displayed numbers follow fixed rules, so two rounds with the same data
+produce the same text:
+
+* The percentage change is rounded to one decimal place with a rounding that
+  resolves ties upwards, and it carries an explicit plus or minus sign. A
+  change that rounds to zero, for example -0.04, is shown as `0.0%` without a
+  sign.
+* The last price is shown with the number of decimals of the normalized
+  tick size of the contract. A tick size of `0.00100000` gives three decimals
+  and a tick size of `10.00000000`, which normalizes to `1E+1`, gives none at
+  all. The precision field of the exchange is never used as a substitute for
+  the tick size.
+* The traded value is shown in USDT with two decimals, a comma as the
+  thousands separator, and a period as the decimal separator, independently
+  of the language of the operating system.
+
+The report is built from the ranking alone, so it never shows a value that
+was not part of the round. The message text itself is not written to the
+activity log; only its length and its reference time are.
+
 ### The activity log
 
 Every run writes to `logs/market-monitor.log`. The folder is created on first
@@ -396,7 +447,7 @@ the exit codes, the Binance request client, the official server time with the
 hourly schedule, the contract catalogue with its eligibility filter, the full
 market summary in a single request, the numeric filters that decide which
 contracts may be ranked, the freshness bound that decides whether the
-summary of those candidates is recent enough, and the ranking of the five
-strongest and the five weakest contracts described here are in place. The
-report, the Telegram delivery, and the deployment runbook are delivered by the
-remaining scheduled work items.
+summary of those candidates is recent enough, the ranking of the five
+strongest and the five weakest contracts described here, and the report that
+renders that ranking are in place. The Telegram delivery and the deployment
+runbook are delivered by the remaining scheduled work items.

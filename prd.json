@@ -216,7 +216,7 @@
         "Unit tests verify layout, Indonesian UTC header for several months, signed one-decimal rounding including the -0.04 case, tickSize scale including exponent forms, USDT volume formatting, the 4,096-character bound, and the non-prediction note; tests pass."
       ],
       "priority": 12,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-008 (report content and formatting); supports FR-19, FR-20."
     },
     {

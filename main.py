@@ -22,7 +22,7 @@ import tempfile
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -759,6 +759,18 @@ class MonitorLogger:
     def send_outcome(self, outcome: str, detail: str = "") -> None:
         """Record the outcome of a Telegram delivery attempt."""
         self._write(logging.INFO, "telegram outcome", "result=%s %s" % (outcome, detail))
+
+    def report_built(self, length: int, reference_time_utc: str) -> None:
+        """Record that the report of the round was built.
+
+        The ten ranked contracts are recorded by ``ranked_results``, so only
+        the size of the message and its reference time are written here.
+        """
+        self._write(
+            logging.INFO,
+            "report built",
+            "length=%d reference=%s" % (length, reference_time_utc),
+        )
 
     def cancellation(self, reason: str, detail: str = "") -> None:
         """Record why a round was cancelled."""
@@ -2011,6 +2023,183 @@ def _ranked_entry(candidate: RankingCandidate) -> Dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Telegram report
+# ---------------------------------------------------------------------------
+
+# The month names of the report header. The mapping is fixed, so the report
+# never depends on the locale of the operating system.
+INDONESIAN_MONTH_NAMES = (
+    "Januari",
+    "Februari",
+    "Maret",
+    "April",
+    "Mei",
+    "Juni",
+    "Juli",
+    "Agustus",
+    "September",
+    "Oktober",
+    "November",
+    "Desember",
+)
+
+REPORT_TITLE = "LAPORAN PASAR FUTURES BINANCE"
+REPORT_STRONGEST_HEADING = "%d TERKUAT" % TOP_N
+REPORT_WEAKEST_HEADING = "%d TERLEMAH" % BOTTOM_N
+REPORT_NOTE = (
+    "Catatan: Peringkat menggambarkan perubahan harga 24 jam, bukan prediksi "
+    "arah harga berikutnya."
+)
+
+# The display scale of a price is the number of decimals of the normalized
+# tick size. A price is never rounded to more places than the exchange allows.
+PERCENT_DISPLAY_SCALE = 1
+VOLUME_DISPLAY_SCALE = 2
+
+
+class ReportError(BinanceError):
+    """The report of the round cannot be built.
+
+    A report that breaks the length limit of Telegram is never truncated and
+    never split, so the round is cancelled and nothing is sent.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+def format_report_timestamp(moment: datetime) -> str:
+    """Render a reference time as ``DD NamaBulan YYYY | HH:MM UTC``.
+
+    The month name comes from the fixed Indonesian mapping, so the report is
+    identical on every machine regardless of the locale of the operating
+    system. The moment is expected to be timezone-aware UTC.
+    """
+    if moment.tzinfo is None or moment.utcoffset() != timedelta(0):
+        raise ReportError(
+            "report_reference_invalid",
+            "the report reference time must be timezone-aware UTC",
+        )
+    utc = moment.astimezone(timezone.utc)
+    month = INDONESIAN_MONTH_NAMES[utc.month - 1]
+    return "%02d %s %04d | %02d:%02d UTC" % (
+        utc.day,
+        month,
+        utc.year,
+        utc.hour,
+        utc.minute,
+    )
+
+
+def price_display_scale(tick_size: Decimal) -> int:
+    """Return the number of decimals a price is shown with.
+
+    The scale is ``max(0, -exponent)`` of the normalized tick size, so a tick
+    size of 0.00100000 gives three decimals and a tick size of 10.00000000,
+    which normalizes to 1E+1, gives no decimals at all.
+    """
+    normalized = tick_size.normalize()
+    exponent = normalized.as_tuple().exponent
+    if not isinstance(exponent, int):
+        # A NaN or an infinity carries a string exponent. Such a tick size is
+        # rejected by the contract catalogue, so it never reaches the report.
+        return 0
+    return max(0, -exponent)
+
+
+def _quantize(value: Decimal, quantum: Decimal) -> Decimal:
+    """Round a value to a quantum without overflowing the decimal context.
+
+    The default context holds 28 significant digits, so a value with more
+    digits than that cannot be quantized. The precision is raised for this
+    single operation, so an unusual value from the exchange cannot break the
+    report of the round.
+    """
+    digits = len(value.as_tuple().digits)
+    with localcontext() as context:
+        context.prec = max(
+            context.prec, digits + abs(quantum.as_tuple().exponent) + 2
+        )
+        return value.quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def format_price(value: Decimal, tick_size: Decimal) -> str:
+    """Render a last price with the decimal scale of the tick size."""
+    scale = price_display_scale(tick_size)
+    rounded = _quantize(value, Decimal(1).scaleb(-scale))
+    return format(rounded, "f")
+
+
+def format_percentage(value: Decimal) -> str:
+    """Render a percentage change with one decimal and an explicit sign.
+
+    A change that rounds to zero is shown as ``0.0%`` without a sign, so a
+    value of -0.04 never appears as ``-0.0%``.
+    """
+    rounded = _quantize(value, Decimal(1).scaleb(-PERCENT_DISPLAY_SCALE))
+    if rounded == 0:
+        return format(abs(rounded), "f") + "%"
+    return format(rounded, "+f") + "%"
+
+
+def format_quote_volume(value: Decimal) -> str:
+    """Render a traded value with two decimals and a thousands separator.
+
+    The comma separates the thousands and the period separates the decimals,
+    independently of the locale of the operating system.
+    """
+    rounded = _quantize(value, Decimal(1).scaleb(-VOLUME_DISPLAY_SCALE))
+    return format(rounded, ",.2f")
+
+
+def format_report_line(position: int, candidate: RankingCandidate) -> str:
+    """Render one ranked contract as a line of the report."""
+    return "%d. %s | %s | Harga: %s USDT | Volume 24J: %s USDT" % (
+        position,
+        candidate.symbol,
+        format_percentage(candidate.price_change_percent),
+        format_price(candidate.last_price, candidate.tick_size),
+        format_quote_volume(candidate.quote_volume),
+    )
+
+
+def build_report(
+    ranking: MarketRanking, reference_time: datetime
+) -> str:
+    """Build the plain-text report of one fully successful round.
+
+    The layout follows the fixed template of the program: the title, the
+    reference time of the round, the strongest group, the weakest group, and
+    the note that states the ranking is not a prediction. The message is
+    plain text without any markup, so Telegram needs no parse mode.
+
+    A message that would exceed the length limit of Telegram is never
+    truncated and never split. The build fails instead, so the round is
+    cancelled and nothing is sent.
+    """
+    header = format_report_timestamp(reference_time)
+    lines: List[str] = [REPORT_TITLE, header, ""]
+    lines.append(REPORT_STRONGEST_HEADING)
+    for position, candidate in enumerate(ranking.strongest, start=1):
+        lines.append(format_report_line(position, candidate))
+    lines.append("")
+    lines.append(REPORT_WEAKEST_HEADING)
+    for position, candidate in enumerate(ranking.weakest, start=1):
+        lines.append(format_report_line(position, candidate))
+    lines.append("")
+    lines.append(REPORT_NOTE)
+    message = "\n".join(lines)
+    if len(message) > TELEGRAM_MAX_CHARS:
+        raise ReportError(
+            "report_too_long",
+            "length=%d limit=%d" % (len(message), TELEGRAM_MAX_CHARS),
+        )
+    return message
+
+
+# ---------------------------------------------------------------------------
 # Single-instance lock
 # ---------------------------------------------------------------------------
 
@@ -2309,7 +2498,25 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         "weakest", [_ranked_entry(candidate) for candidate in ranking.weakest]
     )
 
-    # ponytail: the report and the delivery land with the later work items.
+    # The reference time of the report is the official server time of the
+    # round cut to the minute, so the header never depends on the wall clock
+    # of the computer.
+    reference_time = binance_time.reference_datetime()
+    try:
+        report = build_report(ranking, reference_time)
+    except ReportError as error:
+        context.binance.cancel_round(error)
+        context.events.cancellation(
+            "report_unavailable",
+            "reason=%s" % error.reason,
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    context.events.report_built(
+        len(report), format_report_timestamp(reference_time)
+    )
+
+    # ponytail: the delivery lands with the later work item.
     context.events.info(
         "round pipeline unavailable",
         "mode=%s market_rows=%d candidates=%d"

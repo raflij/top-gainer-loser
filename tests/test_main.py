@@ -4309,5 +4309,395 @@ class RankingInTheRoundTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 2)
 
 
+class ReportBuilderTests(unittest.TestCase):
+    """The report of a round is built deterministically from the ranking."""
+
+    def candidate(
+        self,
+        symbol="BTCUSDT",
+        change="2.345",
+        price="64000.12",
+        volume="123456789.12",
+        tick_size="0.00100000",
+    ):
+        """Build one candidate for the report."""
+        return main.RankingCandidate(
+            symbol=symbol,
+            tick_size=main.Decimal(tick_size),
+            last_price=main.Decimal(price),
+            price_change_percent=main.Decimal(change),
+            quote_volume=main.Decimal(volume),
+        )
+
+    def ranking(self, strongest=None, weakest=None):
+        """Build a ranking of two groups."""
+        return main.MarketRanking(
+            strongest=tuple(strongest if strongest is not None else []),
+            weakest=tuple(weakest if weakest is not None else []),
+        )
+
+    def group(self, count, prefix="S"):
+        """Build a group of candidates with a distinct change each."""
+        return [
+            self.candidate(
+                symbol="%s%02dUSDT" % (prefix, index),
+                change=str(index),
+                price="100",
+                volume="20000000",
+            )
+            for index in range(count)
+        ]
+
+    # -- the header ---------------------------------------------------------
+
+    def test_the_header_carries_the_indonesian_month_name(self):
+        self.assertEqual(
+            main.format_report_timestamp(datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)),
+            "01 Desember 2026 | 00:00 UTC",
+        )
+
+    def test_every_month_has_a_fixed_indonesian_name(self):
+        names = [
+            "Januari",
+            "Februari",
+            "Maret",
+            "April",
+            "Mei",
+            "Juni",
+            "Juli",
+            "Agustus",
+            "September",
+            "Oktober",
+            "November",
+            "Desember",
+        ]
+        self.assertEqual(list(main.INDONESIAN_MONTH_NAMES), names)
+        for index, name in enumerate(names, start=1):
+            moment = datetime(2026, index, 15, 8, 30, tzinfo=timezone.utc)
+            self.assertEqual(
+                main.format_report_timestamp(moment),
+                "15 %s 2026 | 08:30 UTC" % name,
+            )
+
+    def test_the_header_uses_the_day_with_two_digits(self):
+        self.assertEqual(
+            main.format_report_timestamp(datetime(2026, 3, 7, 5, 4, tzinfo=timezone.utc)),
+            "07 Maret 2026 | 05:04 UTC",
+        )
+
+    def test_a_naive_reference_time_is_rejected(self):
+        with self.assertRaises(main.ReportError):
+            main.format_report_timestamp(datetime(2026, 12, 1, 0, 0))
+
+    def test_a_non_utc_reference_time_is_rejected(self):
+        with self.assertRaises(main.ReportError):
+            main.format_report_timestamp(
+                datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc).astimezone(
+                    timezone.utc
+                ).replace(tzinfo=None)
+            )
+
+    # -- the price scale ----------------------------------------------------
+
+    def test_the_price_scale_comes_from_the_normalized_tick_size(self):
+        self.assertEqual(main.price_display_scale(main.Decimal("0.00100000")), 3)
+        self.assertEqual(main.price_display_scale(main.Decimal("10.00000000")), 0)
+        self.assertEqual(main.price_display_scale(main.Decimal("0.01")), 2)
+        self.assertEqual(main.price_display_scale(main.Decimal("1")), 0)
+
+    def test_a_price_is_shown_with_the_scale_of_the_tick_size(self):
+        self.assertEqual(
+            main.format_price(main.Decimal("64000.12"), main.Decimal("0.00100000")),
+            "64000.120",
+        )
+        self.assertEqual(
+            main.format_price(main.Decimal("64000.12"), main.Decimal("10.00000000")),
+            "64000",
+        )
+        self.assertEqual(
+            main.format_price(main.Decimal("64000.12"), main.Decimal("0.01")),
+            "64000.12",
+        )
+
+    def test_the_price_is_rounded_half_up(self):
+        self.assertEqual(
+            main.format_price(main.Decimal("1.005"), main.Decimal("0.001")),
+            "1.005",
+        )
+        self.assertEqual(
+            main.format_price(main.Decimal("1.0005"), main.Decimal("0.001")),
+            "1.001",
+        )
+
+    # -- the percentage -----------------------------------------------------
+
+    def test_a_positive_change_carries_an_explicit_plus(self):
+        self.assertEqual(main.format_percentage(main.Decimal("2.345")), "+2.3%")
+
+    def test_a_negative_change_carries_a_minus(self):
+        self.assertEqual(main.format_percentage(main.Decimal("-3.21")), "-3.2%")
+
+    def test_a_change_that_rounds_to_zero_has_no_sign(self):
+        self.assertEqual(main.format_percentage(main.Decimal("-0.04")), "0.0%")
+        self.assertEqual(main.format_percentage(main.Decimal("0.04")), "0.0%")
+        self.assertEqual(main.format_percentage(main.Decimal("-0.0")), "0.0%")
+
+    def test_a_change_is_rounded_half_up_to_one_decimal(self):
+        self.assertEqual(main.format_percentage(main.Decimal("2.35")), "+2.4%")
+        self.assertEqual(main.format_percentage(main.Decimal("2.25")), "+2.3%")
+
+    # -- the traded value ---------------------------------------------------
+
+    def test_the_traded_value_uses_a_comma_and_two_decimals(self):
+        self.assertEqual(
+            main.format_quote_volume(main.Decimal("1234567.9")),
+            "1,234,567.90",
+        )
+        self.assertEqual(
+            main.format_quote_volume(main.Decimal("123456789.12")),
+            "123,456,789.12",
+        )
+
+    def test_the_traded_value_is_rounded_half_up(self):
+        self.assertEqual(
+            main.format_quote_volume(main.Decimal("1234567.895")),
+            "1,234,567.90",
+        )
+
+    def test_a_value_with_more_digits_than_the_decimal_context_is_rendered(self):
+        # The default decimal context holds 28 significant digits. A value
+        # with more digits than that must not break the report of the round.
+        long_value = main.Decimal("1" * 40 + ".5")
+        self.assertEqual(
+            main.format_quote_volume(long_value),
+            "1,111,111,111,111,111,111,111,111,111,111,111,111,111.50",
+        )
+        self.assertEqual(
+            main.format_price(long_value, main.Decimal("0.00000001")),
+            "1" * 40 + ".50000000",
+        )
+
+    # -- the layout ---------------------------------------------------------
+
+    def test_the_report_follows_the_fixed_template(self):
+        message = main.build_report(
+            self.ranking(strongest=self.group(5), weakest=self.group(5, "W")),
+            datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        lines = message.split("\n")
+        self.assertEqual(lines[0], "LAPORAN PASAR FUTURES BINANCE")
+        self.assertEqual(lines[1], "01 Desember 2026 | 00:00 UTC")
+        self.assertEqual(lines[2], "")
+        self.assertEqual(lines[3], "5 TERKUAT")
+        self.assertEqual(lines[10], "5 TERLEMAH")
+        self.assertEqual(
+            lines[-1],
+            "Catatan: Peringkat menggambarkan perubahan harga 24 jam, bukan "
+            "prediksi arah harga berikutnya.",
+        )
+
+    def test_the_report_displays_all_ten_contracts(self):
+        message = main.build_report(
+            self.ranking(strongest=self.group(5), weakest=self.group(5, "W")),
+            datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        for index in range(5):
+            self.assertIn("S%02dUSDT" % index, message)
+            self.assertIn("W%02dUSDT" % index, message)
+
+    def test_every_contract_line_carries_all_the_required_values(self):
+        message = main.build_report(
+            self.ranking(
+                strongest=[
+                    self.candidate(
+                        symbol="BTCUSDT",
+                        change="2.345",
+                        price="64000.12",
+                        volume="123456789.12",
+                    )
+                ],
+                weakest=[],
+            ),
+            datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertIn(
+            "1. BTCUSDT | +2.3% | Harga: 64000.120 USDT | "
+            "Volume 24J: 123,456,789.12 USDT",
+            message,
+        )
+
+    def test_the_report_is_plain_text_without_any_markup(self):
+        message = main.build_report(
+            self.ranking(strongest=self.group(5), weakest=self.group(5, "W")),
+            datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        for marker in ("<b>", "</b>", "*", "_", "`", "["):
+            self.assertNotIn(marker, message)
+
+    def test_the_report_carries_the_non_prediction_note(self):
+        message = main.build_report(
+            self.ranking(strongest=self.group(5), weakest=self.group(5, "W")),
+            datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertIn("bukan prediksi arah harga berikutnya", message)
+
+    def test_the_report_is_built_deterministically(self):
+        ranking = self.ranking(strongest=self.group(5), weakest=self.group(5, "W"))
+        moment = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            main.build_report(ranking, moment), main.build_report(ranking, moment)
+        )
+
+    # -- the length limit ---------------------------------------------------
+
+    def test_a_report_within_the_limit_is_built(self):
+        message = main.build_report(
+            self.ranking(strongest=self.group(5), weakest=self.group(5, "W")),
+            datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertLessEqual(len(message), main.TELEGRAM_MAX_CHARS)
+
+    def test_a_report_that_exceeds_the_limit_is_never_built(self):
+        long_symbols = [
+            self.candidate(
+                symbol="S" * 200 + str(index),
+                change="1.23456789",
+                price="1" * 200,
+                volume="9" * 200,
+                tick_size="0.00000001",
+            )
+            for index in range(5)
+        ]
+        with self.assertRaises(main.ReportError) as raised:
+            main.build_report(
+                self.ranking(strongest=long_symbols, weakest=long_symbols),
+                datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(raised.exception.reason, "report_too_long")
+
+    def test_the_limit_is_the_documented_telegram_bound(self):
+        self.assertEqual(main.TELEGRAM_MAX_CHARS, 4096)
+
+
+class ReportInTheRoundTests(unittest.TestCase):
+    """The round builds the report of the current round."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.store = main.RuntimeStateStore(
+            path=self.directory / "state.json", state=main.RuntimeState()
+        )
+        main.write_state(self.directory / "state.json", self.store.state)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def round_with(self, *entries):
+        """Run one round against the given ticker records."""
+        session = FakeSession(
+            [
+                FakeResponse(
+                    payload={
+                        "symbols": [
+                            exchange_info_symbol(symbol=entry["symbol"]) for entry in entries
+                        ]
+                    }
+                ),
+                FakeResponse(payload=list(entries)),
+            ]
+        )
+        client = main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=lambda: 1000.0,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        code = main.run_round(context, main.BinanceTime(1796119200000, 1000.0))
+        return code, session
+
+    def log_content(self):
+        self.remove_handlers()
+        return (self.directory / "logs" / "market-monitor.log").read_text(
+            encoding="utf-8"
+        )
+
+    def entries(self, count):
+        """Build ticker records with a distinct change for every contract."""
+        return [
+            ticker_entry(
+                symbol="S%02dUSDT" % index,
+                price_change_percent=str(index),
+                quote_volume="20000000",
+                close_time=1796119200000,
+            )
+            for index in range(count)
+        ]
+
+    def test_the_round_builds_the_report(self):
+        self.round_with(*self.entries(10))
+        content = self.log_content()
+        self.assertIn("report built", content)
+        self.assertIn("reference=01 Desember 2026 | 10:00 UTC", content)
+
+    def test_the_report_is_never_written_to_the_log(self):
+        self.round_with(*self.entries(10))
+        content = self.log_content()
+        self.assertNotIn("LAPORAN PASAR FUTURES BINANCE", content)
+
+    def test_a_report_that_breaks_the_limit_cancels_the_round(self):
+        # A symbol long enough to push the message beyond the Telegram limit
+        # must cancel the round instead of shortening the message.
+        entries = [
+            ticker_entry(
+                symbol="%s%02dUSDT" % ("S" * 400, index),
+                price_change_percent=str(index),
+                quote_volume="20000000",
+                close_time=1796119200000,
+            )
+            for index in range(10)
+        ]
+        self.round_with(*entries)
+        content = self.log_content()
+        self.assertIn("round cancelled", content)
+        self.assertIn("report_too_long", content)
+        self.assertNotIn("report built", content)
+
+
 if __name__ == "__main__":
     unittest.main()

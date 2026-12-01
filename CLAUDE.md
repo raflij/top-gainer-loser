@@ -168,6 +168,33 @@ raises `main.ContractListError` for every unusable answer.
   `strongest` or `weakest`, and records the raw values. The rounding and the
   display scale belong to the report.
 
+## Report
+
+- `main.build_report(ranking, reference_time)` is a pure function over the
+  ranking of the round and the reference time, so it can be covered without a
+  client. The layout follows the fixed template of PRD section 7.3.
+- The header time comes from `binance_time.reference_datetime()`, which is the
+  server time of the round cut to the minute. `main.format_report_timestamp()`
+  renders it as `DD NamaBulan YYYY | HH:MM UTC` from the fixed
+  `main.INDONESIAN_MONTH_NAMES` mapping, never from the operating-system locale.
+- The price scale is `max(0, -exponent)` of `Decimal.normalize()` of the tick
+  size, so `0.00100000` gives three decimals and `10.00000000`, normalized as
+  `1E+1`, gives none. `pricePrecision` is never used.
+- The percentage change is rounded to one decimal with `ROUND_HALF_UP` and
+  carries an explicit sign. A value that rounds to zero, for example `-0.04`,
+  is shown as `0.0%` without a sign.
+- The traded value uses `ROUND_HALF_UP` to two decimals with a comma as the
+  thousands separator and a period as the decimal separator, independent of
+  the locale.
+- A message longer than `TELEGRAM_MAX_CHARS` is never truncated and never
+  split. `main.build_report()` raises `main.ReportError` with the reason
+  `report_too_long` instead, and the round is cancelled.
+- `main._quantize()` raises the decimal context precision for the single
+  operation, because the default context holds only 28 significant digits and
+  `Decimal.quantize()` raises `InvalidOperation` beyond that.
+- The message text is never written to the log. `MonitorLogger.report_built()`
+  records only the length and the reference time.
+
 ## Startup order
 
 `main.start()` holds the fixed sequence: version guard, settings, secrets,
