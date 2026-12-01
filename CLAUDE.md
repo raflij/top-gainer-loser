@@ -86,6 +86,26 @@ passed since then.
 - `main.run_round(context, binance_time)` is the single pipeline seam that
   TASK-015 fills in. Both modes call it unchanged.
 
+## Contract catalogue
+
+`main.fetch_eligible_contracts(client, excluded_assets)` reads
+`/fapi/v1/exchangeInfo` once per round and returns the monitored contracts.
+`main.parse_exchange_info(payload, excluded_assets)` holds the whole filter and
+raises `main.ContractListError` for every unusable answer.
+
+- The eligibility is strict: `PERPETUAL`, `TRADING`, `quoteAsset == USDT`,
+  `marginAsset == USDT`, and a base asset outside `excluded_assets`. Any other
+  contract type, including `TRADIFI_PERPETUAL`, is never monitored.
+- The `symbol` is the identity that joins the contract with the market data of
+  the same round. An empty or duplicated symbol cancels the round.
+- A monitored contract needs exactly one `PRICE_FILTER` with a finite positive
+  `tickSize` parsed with `Decimal` from an integer or a string only. The
+  `pricePrecision` field of the answer is never a substitute for it.
+- A structural problem cancels the round, so call `client.cancel_round(error)`
+  before raising, exactly like `main.fetch_server_time()` does.
+- `main.EligibleContract` carries `symbol`, `base_asset`, and `tick_size`. The
+  display scale of the price is `max(0, -exponent)` of the normalized tick size.
+
 ## Startup order
 
 `main.start()` holds the fixed sequence: version guard, settings, secrets,

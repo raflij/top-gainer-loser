@@ -33,6 +33,11 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - `main.next_hour_boundary()` returns the first boundary strictly after an estimate, so a moment exactly on a boundary belongs to the hour that ended. The hourly schedule is owned by `main.BinanceTimeScheduler`; the pipeline never implements it.
 - A retry loop that catches `BinanceError` also catches `BinanceRateLimited` and `BinanceHalt`. Re-raise the halt, and let a rate limit without a valid `Retry-After` fall through to the ordinary retry delay, otherwise the loop spins on the endpoint with no wait.
 - `main.run_round(context, binance_time)` is the shared pipeline seam that both modes call. TASK-015 replaces its body and keeps the signature.
+- The contract catalogue is read with `main.fetch_eligible_contracts(client, excluded_assets)`. The whole filter lives in `main.parse_exchange_info(payload, excluded_assets)`, which raises `main.ContractListError` for every unusable answer and never returns a partial result.
+- The eligibility filter is strict on purpose: only `PERPETUAL`, `TRADING`, `quoteAsset == USDT`, and `marginAsset == USDT` are monitored. Any other contract type, including `TRADIFI_PERPETUAL`, is skipped. No symbol list is ever hard-coded, so the monitored set follows every answer.
+- The `symbol` of a contract is the identity for the join with the market data of the same round. An empty, padded, or duplicated symbol cancels the round.
+- The tick size comes from the single `PRICE_FILTER` of the contract and is parsed with `Decimal` from an integer or a string only. The `pricePrecision` field of the answer is never read as a substitute for it.
+- A structural failure of the catalogue calls `client.cancel_round(error)` before raising, exactly like `main.fetch_server_time()` does, so no later request of the round is sent.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -136,4 +141,22 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Gotchas encountered: the fake session in the tests must answer the time endpoint from the clock. A session that returns a fixed payload makes the estimate and the boundary arithmetic untestable.
   - Useful context: `main.run_round(context, binance_time)` is the shared pipeline seam. TASK-015 replaces its body with the real pipeline and keeps the signature, because both modes already call it with the official time of their round.
   - Useful context: the exit codes of the two modes are still owned by TASK-015. `run_once()` returns the code of the round, and the routine loop keeps running after a cancelled round.
+---
+
+## 2026-12-01 - TASK-007
+- Implemented the contract catalogue: `main.EXCHANGE_INFO_ENDPOINT`, `main.EligibleContract`, `main.ContractListError`, `main.parse_exchange_info(payload, excluded_assets)`, and `main.fetch_eligible_contracts(client, excluded_assets)`. The catalogue is read once per round from `/fapi/v1/exchangeInfo` with no symbol parameter.
+- The eligibility filter is strict: only `contractType == PERPETUAL`, `status == TRADING`, `quoteAsset == USDT`, and `marginAsset == USDT` are monitored, and the base asset must be outside the normalized `excluded_assets` list. `TRADIFI_PERPETUAL` and every other contract type are skipped.
+- The `symbol` is the identity for the join with the market data of the same round. An empty, padded, or duplicated symbol identity cancels the round, as does an answer that is not an object, has no `symbols` array, carries an empty list, or holds an incomplete symbol entry.
+- Every monitored contract must carry exactly one `PRICE_FILTER` with a tick size that reads as a finite positive `Decimal` parsed from an integer or a string. A missing, repeated, malformed, zero, negative, or non-finite tick size cancels the round. `pricePrecision` is never read.
+- `run_round()` now fetches the catalogue, logs the eligible pair count, and cancels the round with a logged reason when the answer is unusable. The market summary, ranking, report, and delivery still land with the later work items.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `CLAUDE.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: the filter is a pure function over the answer, `main.parse_exchange_info()`, and the fetching wrapper only adds the request and the round cancellation. A test can therefore cover every rule without any client.
+  - Patterns discovered: `main.EligibleContract` carries `symbol`, `base_asset`, and `tick_size`. TASK-008 joins the market data on `symbol` and TASK-012 derives the display scale from `tick_size`.
+  - Patterns discovered: the structural fields of a symbol entry are validated for every entry of the answer, not only for the monitored ones, so a broken catalogue never passes unnoticed because one contract was skipped.
+  - Gotchas encountered: the identity of a contract must be checked before the eligibility filter, otherwise a duplicated symbol that is skipped by the filter would never be noticed.
+  - Gotchas encountered: `Decimal("Infinity")` parses without an exception, so the finiteness check has to be made explicitly after the conversion.
+  - Gotchas encountered: `Decimal(float)` is accepted by the standard library, so a tick size that arrives as a JSON float has to be rejected before the conversion, exactly like `min_quote_volume_usdt` in the settings.
+  - Useful context: `main.run_round()` returns `EXIT_CODE_RUNTIME_FAILURE` for a cancelled round. TASK-015 owns the exit codes of the two modes and replaces the placeholder body of the round.
+  - Useful context: the round now issues the official time and the catalogue. The 24 hour ticker is the third and last counted request of the round and is delivered by TASK-008.
 ---

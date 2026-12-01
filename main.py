@@ -1365,6 +1365,204 @@ class BinanceTimeScheduler:
 
 
 # ---------------------------------------------------------------------------
+# Contract catalogue
+# ---------------------------------------------------------------------------
+
+EXCHANGE_INFO_ENDPOINT = "/fapi/v1/exchangeInfo"
+
+# The monitored contract profile. The filter is strict on purpose: a contract
+# of any other type, including TRADIFI_PERPETUAL, is not monitored.
+_MONITORED_CONTRACT_TYPE = "PERPETUAL"
+_MONITORED_STATUS = "TRADING"
+_MONITORED_QUOTE_ASSET = "USDT"
+_MONITORED_MARGIN_ASSET = "USDT"
+
+# The fields every symbol entry of the answer has to carry, so the eligibility
+# can be decided.
+_REQUIRED_SYMBOL_FIELDS = (
+    "symbol",
+    "contractType",
+    "status",
+    "baseAsset",
+    "quoteAsset",
+    "marginAsset",
+)
+
+# The filter that carries the display precision of the price. The price
+# precision field of the answer is never used as a substitute for it.
+_PRICE_FILTER_TYPE = "PRICE_FILTER"
+
+
+class ContractListError(BinanceError):
+    """The contract catalogue could not be used.
+
+    The round is cancelled. No contract is ever added or removed from a
+    hard-coded list: the eligibility is recalculated from every answer.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class EligibleContract:
+    """One monitored contract of the current round.
+
+    The symbol is the identity that joins the contract with the market data
+    of the same round. The tick size carries the display precision of the
+    price.
+    """
+
+    symbol: str
+    base_asset: str
+    tick_size: Decimal
+
+
+def _parse_tick_size(value: Any, symbol: str) -> Decimal:
+    """Return a tick size as a finite positive Decimal.
+
+    Only an integer or a decimal string is accepted. A boolean, a floating
+    point number, a missing value, a malformed value, zero, a negative
+    number, and a non-finite value are all rejected.
+    """
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ContractListError("exchange_info_invalid_tick_size", "symbol=%s" % symbol)
+    if isinstance(value, int):
+        number = Decimal(value)
+    elif isinstance(value, str):
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            raise ContractListError(
+                "exchange_info_invalid_tick_size", "symbol=%s" % symbol
+            )
+    else:
+        raise ContractListError("exchange_info_invalid_tick_size", "symbol=%s" % symbol)
+    if not number.is_finite() or number <= 0:
+        raise ContractListError("exchange_info_invalid_tick_size", "symbol=%s" % symbol)
+    return number
+
+
+def _price_filter_tick_size(filters: Any, symbol: str) -> Decimal:
+    """Return the tick size of the single PRICE_FILTER of a contract."""
+    if not isinstance(filters, list):
+        raise ContractListError("exchange_info_invalid_filters", "symbol=%s" % symbol)
+    price_filters: List[Dict[str, Any]] = []
+    for entry in filters:
+        if not isinstance(entry, dict):
+            raise ContractListError("exchange_info_invalid_filters", "symbol=%s" % symbol)
+        if entry.get("filterType") == _PRICE_FILTER_TYPE:
+            price_filters.append(entry)
+    if len(price_filters) != 1:
+        raise ContractListError(
+            "exchange_info_price_filter_count",
+            "symbol=%s count=%d" % (symbol, len(price_filters)),
+        )
+    return _parse_tick_size(price_filters[0].get("tickSize"), symbol)
+
+
+def parse_exchange_info(
+    payload: Any, excluded_assets: Sequence[str]
+) -> Tuple[EligibleContract, ...]:
+    """Return the monitored contracts of the current catalogue answer.
+
+    A contract is monitored when it is a perpetual contract, is trading, is
+    quoted and margined in USDT, and its base asset is not covered by the
+    exclusion list of the owner. The symbol is the identity of the contract
+    and has to be unique in the answer.
+
+    An answer that is empty, malformed, or incomplete cancels the round.
+    """
+    if not isinstance(payload, dict):
+        raise ContractListError("exchange_info_invalid_payload")
+    symbols = payload.get("symbols")
+    if not isinstance(symbols, list):
+        raise ContractListError("exchange_info_missing_symbols")
+    if not symbols:
+        raise ContractListError("exchange_info_empty_symbols")
+
+    excluded = {code.strip().upper() for code in excluded_assets}
+    identities = set()
+    contracts: List[EligibleContract] = []
+
+    for entry in symbols:
+        if not isinstance(entry, dict):
+            raise ContractListError("exchange_info_invalid_symbol_entry")
+        missing = [field for field in _REQUIRED_SYMBOL_FIELDS if field not in entry]
+        if missing:
+            raise ContractListError(
+                "exchange_info_incomplete_symbol_entry",
+                "missing=%s" % ",".join(sorted(missing)),
+            )
+        text_fields = (
+            "symbol",
+            "contractType",
+            "status",
+            "baseAsset",
+            "quoteAsset",
+            "marginAsset",
+        )
+        for field in text_fields:
+            if not isinstance(entry[field], str):
+                raise ContractListError(
+                    "exchange_info_incomplete_symbol_entry", "field=%s" % field
+                )
+
+        symbol = entry["symbol"]
+        if not symbol.strip():
+            raise ContractListError("exchange_info_empty_symbol_identity")
+        if symbol != symbol.strip():
+            raise ContractListError(
+                "exchange_info_invalid_symbol_identity", "symbol=%s" % symbol
+            )
+        if symbol in identities:
+            raise ContractListError(
+                "exchange_info_duplicate_symbol_identity", "symbol=%s" % symbol
+            )
+        identities.add(symbol)
+
+        if entry["contractType"] != _MONITORED_CONTRACT_TYPE:
+            continue
+        if entry["status"] != _MONITORED_STATUS:
+            continue
+        if entry["quoteAsset"] != _MONITORED_QUOTE_ASSET:
+            continue
+        if entry["marginAsset"] != _MONITORED_MARGIN_ASSET:
+            continue
+
+        base_asset = entry["baseAsset"].strip()
+        if base_asset.upper() in excluded:
+            continue
+
+        contracts.append(
+            EligibleContract(
+                symbol=symbol,
+                base_asset=base_asset,
+                tick_size=_price_filter_tick_size(entry.get("filters"), symbol),
+            )
+        )
+    return tuple(contracts)
+
+
+def fetch_eligible_contracts(
+    client: BinanceClient, excluded_assets: Sequence[str]
+) -> Tuple[EligibleContract, ...]:
+    """Fetch the contract catalogue and return the monitored contracts.
+
+    An unusable answer cancels the round, so no later request of that round
+    is sent.
+    """
+    response = client.get(EXCHANGE_INFO_ENDPOINT)
+    try:
+        return parse_exchange_info(response.payload, excluded_assets)
+    except ContractListError as error:
+        client.cancel_round(error)
+        raise
+
+
+# ---------------------------------------------------------------------------
 # Single-instance lock
 # ---------------------------------------------------------------------------
 
@@ -1587,12 +1785,27 @@ Runner = Callable[[RunContext], int]
 def run_round(context: RunContext, binance_time: BinanceTime) -> int:
     """Perform one monitoring round with the official time of that round.
 
-    The market data pipeline is delivered by the later work items, so the
-    round cannot be reported yet. The official time is already read and
-    validated when this is reached.
+    The official time is already read and validated when this is reached. The
+    contract catalogue is fetched here, so only the monitored contracts of the
+    current round can reach the ranking. A failure cancels the round and
+    nothing is sent.
     """
-    # ponytail: the round pipeline lands with the contract list, the market
-    # summary, and the Telegram sender; replace this body with the shared
+    try:
+        contracts = fetch_eligible_contracts(
+            context.binance, context.settings.excluded_assets
+        )
+    except BinanceHalt:
+        raise
+    except BinanceError as error:
+        context.events.cancellation(
+            "exchange_info_unavailable",
+            "reason=%s" % getattr(error, "reason", type(error).__name__),
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    context.events.eligible_pair_count(len(contracts))
+    # ponytail: the market summary, the ranking, the report, and the delivery
+    # land with the later work items; replace this body with the shared
     # pipeline call.
     context.events.info(
         "round pipeline unavailable",

@@ -2672,5 +2672,332 @@ def _raise_halt(endpoint, params=None):
     raise main.BinanceHalt("binance_418_halt")
 
 
+def exchange_info_symbol(
+    symbol="BTCUSDT",
+    contract_type="PERPETUAL",
+    status="TRADING",
+    base_asset="BTC",
+    quote_asset="USDT",
+    margin_asset="USDT",
+    tick_size="0.00100000",
+    filters=None,
+    **overrides,
+):
+    """Build one symbol entry of a contract catalogue answer."""
+    entry = {
+        "symbol": symbol,
+        "contractType": contract_type,
+        "status": status,
+        "baseAsset": base_asset,
+        "quoteAsset": quote_asset,
+        "marginAsset": margin_asset,
+        "filters": (
+            filters
+            if filters is not None
+            else [{"filterType": "PRICE_FILTER", "tickSize": tick_size}]
+        ),
+    }
+    entry.update(overrides)
+    return entry
+
+
+class ContractCatalogueTests(unittest.TestCase):
+    """The contract catalogue is fetched once and filtered strictly."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC", "FDUSD"),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.state_path = self.directory / "state.json"
+        self.store = main.RuntimeStateStore(
+            path=self.state_path, state=main.RuntimeState()
+        )
+        main.write_state(self.state_path, self.store.state)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def client(self, session):
+        return main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=lambda: 1000.0,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+
+    # -- the request ------------------------------------------------------
+
+    def test_the_catalogue_is_fetched_once_from_the_exchange_info_endpoint(self):
+        session = FakeSession([FakeResponse(payload={"symbols": []})])
+        with self.assertRaises(main.ContractListError):
+            main.fetch_eligible_contracts(self.client(session), ("USDC",))
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(
+            session.calls[0]["url"], "https://fapi.binance.com/fapi/v1/exchangeInfo"
+        )
+
+    def test_no_symbol_parameter_is_sent(self):
+        session = FakeSession([FakeResponse(payload={"symbols": []})])
+        with self.assertRaises(main.ContractListError):
+            main.fetch_eligible_contracts(self.client(session), ("USDC",))
+        self.assertIsNone(session.calls[0]["params"])
+
+    def test_an_unusable_answer_cancels_the_round(self):
+        session = FakeSession([FakeResponse(payload={"symbols": []})])
+        client = self.client(session)
+        with self.assertRaises(main.ContractListError):
+            main.fetch_eligible_contracts(client, ("USDC",))
+        with self.assertRaises(main.ContractListError):
+            client.get("/fapi/v1/ticker/24hr")
+        self.assertEqual(len(session.calls), 1)
+
+    # -- the eligibility --------------------------------------------------
+
+    def test_a_perpetual_usdt_contract_is_eligible(self):
+        payload = {"symbols": [exchange_info_symbol()]}
+        contracts = main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(len(contracts), 1)
+        self.assertEqual(contracts[0].symbol, "BTCUSDT")
+        self.assertEqual(contracts[0].base_asset, "BTC")
+        self.assertEqual(contracts[0].tick_size, main.Decimal("0.00100000"))
+
+    def test_a_non_perpetual_contract_type_is_excluded(self):
+        payload = {"symbols": [exchange_info_symbol(contract_type="CURRENT_QUARTER")]}
+        self.assertEqual(main.parse_exchange_info(payload, ("USDC",)), ())
+
+    def test_a_tradifi_perpetual_contract_is_excluded(self):
+        payload = {"symbols": [exchange_info_symbol(contract_type="TRADIFI_PERPETUAL")]}
+        self.assertEqual(main.parse_exchange_info(payload, ("USDC",)), ())
+
+    def test_a_contract_that_is_not_trading_is_excluded(self):
+        payload = {"symbols": [exchange_info_symbol(status="BREAK")]}
+        self.assertEqual(main.parse_exchange_info(payload, ("USDC",)), ())
+
+    def test_a_contract_not_quoted_in_usdt_is_excluded(self):
+        payload = {"symbols": [exchange_info_symbol(quote_asset="USDC")]}
+        self.assertEqual(main.parse_exchange_info(payload, ("USDC",)), ())
+
+    def test_a_contract_not_margined_in_usdt_is_excluded(self):
+        payload = {"symbols": [exchange_info_symbol(margin_asset="BUSD")]}
+        self.assertEqual(main.parse_exchange_info(payload, ("USDC",)), ())
+
+    def test_an_excluded_base_asset_is_removed(self):
+        payload = {
+            "symbols": [
+                exchange_info_symbol(symbol="BTCUSDT", base_asset="BTC"),
+                exchange_info_symbol(symbol="USDCUSDT", base_asset="USDC"),
+            ]
+        }
+        contracts = main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual([contract.symbol for contract in contracts], ["BTCUSDT"])
+
+    def test_the_exclusion_comparison_is_normalized_to_uppercase(self):
+        payload = {
+            "symbols": [exchange_info_symbol(symbol="USDCUSDT", base_asset="usdc")]
+        }
+        contracts = main.parse_exchange_info(payload, (" usdc ",))
+        self.assertEqual(contracts, ())
+
+    def test_the_eligibility_is_recalculated_from_every_answer(self):
+        first = {"symbols": [exchange_info_symbol(symbol="BTCUSDT")]}
+        second = {
+            "symbols": [
+                exchange_info_symbol(symbol="BTCUSDT"),
+                exchange_info_symbol(symbol="ETHUSDT", base_asset="ETH"),
+            ]
+        }
+        self.assertEqual(len(main.parse_exchange_info(first, ("USDC",))), 1)
+        self.assertEqual(len(main.parse_exchange_info(second, ("USDC",))), 2)
+
+    # -- the identity of a contract ---------------------------------------
+
+    def test_a_duplicated_symbol_identity_cancels_the_round(self):
+        payload = {
+            "symbols": [
+                exchange_info_symbol(symbol="BTCUSDT"),
+                exchange_info_symbol(symbol="BTCUSDT", base_asset="ETH"),
+            ]
+        }
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(
+            caught.exception.reason, "exchange_info_duplicate_symbol_identity"
+        )
+
+    def test_an_empty_symbol_identity_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(symbol="")]}
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_empty_symbol_identity")
+
+    # -- the tick size ----------------------------------------------------
+
+    def test_a_missing_price_filter_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(filters=[])]}
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_price_filter_count")
+
+    def test_a_missing_filters_field_cancels_the_round(self):
+        entry = exchange_info_symbol()
+        entry.pop("filters")
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info({"symbols": [entry]}, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_invalid_filters")
+
+    def test_a_duplicated_price_filter_cancels_the_round(self):
+        filters = [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.00100000"},
+            {"filterType": "PRICE_FILTER", "tickSize": "0.01000000"},
+        ]
+        payload = {"symbols": [exchange_info_symbol(filters=filters)]}
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_price_filter_count")
+
+    def test_a_missing_tick_size_cancels_the_round(self):
+        filters = [{"filterType": "PRICE_FILTER"}]
+        payload = {"symbols": [exchange_info_symbol(filters=filters)]}
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_invalid_tick_size")
+
+    def test_a_malformed_tick_size_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(tick_size="not a number")]}
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_invalid_tick_size")
+
+    def test_a_zero_tick_size_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(tick_size="0")]}
+        with self.assertRaises(main.ContractListError):
+            main.parse_exchange_info(payload, ("USDC",))
+
+    def test_a_negative_tick_size_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(tick_size="-0.001")]}
+        with self.assertRaises(main.ContractListError):
+            main.parse_exchange_info(payload, ("USDC",))
+
+    def test_a_non_finite_tick_size_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(tick_size="Infinity")]}
+        with self.assertRaises(main.ContractListError):
+            main.parse_exchange_info(payload, ("USDC",))
+
+    def test_a_tick_size_as_a_float_cancels_the_round(self):
+        payload = {"symbols": [exchange_info_symbol(tick_size=0.001)]}
+        with self.assertRaises(main.ContractListError):
+            main.parse_exchange_info(payload, ("USDC",))
+
+    def test_the_price_precision_is_never_used_instead_of_the_tick_size(self):
+        payload = {
+            "symbols": [
+                exchange_info_symbol(
+                    tick_size="0.00100000", pricePrecision=8
+                )
+            ]
+        }
+        contracts = main.parse_exchange_info(payload, ("USDC",))
+        self.assertEqual(contracts[0].tick_size, main.Decimal("0.00100000"))
+
+    # -- the shape of the answer ------------------------------------------
+
+    def test_an_answer_that_is_not_an_object_cancels_the_round(self):
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info([], ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_invalid_payload")
+
+    def test_a_missing_symbols_array_cancels_the_round(self):
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info({"timezone": "UTC"}, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_missing_symbols")
+
+    def test_an_empty_symbols_array_cancels_the_round(self):
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info({"symbols": []}, ("USDC",))
+        self.assertEqual(caught.exception.reason, "exchange_info_empty_symbols")
+
+    def test_an_incomplete_symbol_entry_cancels_the_round(self):
+        entry = exchange_info_symbol()
+        entry.pop("marginAsset")
+        with self.assertRaises(main.ContractListError) as caught:
+            main.parse_exchange_info({"symbols": [entry]}, ("USDC",))
+        self.assertEqual(
+            caught.exception.reason, "exchange_info_incomplete_symbol_entry"
+        )
+
+    def test_a_symbol_entry_that_is_not_an_object_cancels_the_round(self):
+        with self.assertRaises(main.ContractListError):
+            main.parse_exchange_info({"symbols": ["BTCUSDT"]}, ("USDC",))
+
+    # -- the round --------------------------------------------------------
+
+    def context(self, session):
+        return main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=self.client(session),
+        )
+
+    def test_the_round_fetches_the_catalogue_after_the_official_time(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"serverTime": 1796119200000}),
+                FakeResponse(payload={"symbols": [exchange_info_symbol()]}),
+            ]
+        )
+        context = self.context(session)
+        main.run_once(context)
+        self.assertEqual(
+            [call["url"] for call in session.calls],
+            [
+                "https://fapi.binance.com/fapi/v1/time",
+                "https://fapi.binance.com/fapi/v1/exchangeInfo",
+            ],
+        )
+
+    def test_the_round_cancels_when_the_catalogue_is_unusable(self):
+        session = FakeSession(
+            [
+                FakeResponse(payload={"serverTime": 1796119200000}),
+                FakeResponse(payload={"symbols": []}),
+            ]
+        )
+        context = self.context(session)
+        self.assertEqual(
+            main.run_round(context, main.BinanceTime(1796119200000, 1000.0)),
+            main.EXIT_CODE_RUNTIME_FAILURE,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

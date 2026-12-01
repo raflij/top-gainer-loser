@@ -174,6 +174,26 @@ The time shown on a report is the server time of the round cut to the minute,
 not the boundary that was aimed for, so a manual run and a delay both stay
 visible.
 
+### The contract catalogue
+
+Every round reads the contract catalogue from `/fapi/v1/exchangeInfo` once.
+Only contracts that are perpetual, are trading, are quoted in USDT, are margined
+in USDT, and whose base asset is absent from the exclusion list of the owner are
+monitored. The filter is strict on purpose: a contract of any other type,
+including `TRADIFI_PERPETUAL`, is never monitored. The monitored set is
+recalculated from every answer, so a contract that Binance adds or retires
+takes effect on the next round without any change to the program.
+
+The `symbol` of a contract is its identity for the join with the market data of
+the same round. An empty or repeated symbol identity cancels the round, as does
+an answer that is empty, malformed, or incomplete.
+
+Every monitored contract must carry exactly one `PRICE_FILTER` with a tick size
+that reads as a finite positive decimal. The tick size decides how many decimal
+places the price is shown with. The price precision field of the answer is never
+used as a substitute for it. A missing, repeated, malformed, zero, or negative
+tick size cancels the round.
+
 ### The activity log
 
 Every run writes to `logs/market-monitor.log`. The folder is created on first
@@ -266,7 +286,8 @@ records the shutdown.
 
 The program structure, settings validation, the secrets loader, the runtime
 state store, the activity log, the startup sequence, the single-instance lock,
-the exit codes, the Binance request client, and the official server time with
-the hourly schedule described here are in place. The monitoring pipeline, the
-contract list, the market summary, the Telegram delivery, and the deployment
-runbook are delivered by the remaining scheduled work items.
+the exit codes, the Binance request client, the official server time with the
+hourly schedule, and the contract catalogue with its eligibility filter
+described here are in place. The market summary, the freshness check, the
+ranking, the report, the Telegram delivery, and the deployment runbook are
+delivered by the remaining scheduled work items.

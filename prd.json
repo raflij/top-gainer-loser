@@ -127,7 +127,7 @@
         "Unit tests cover every eligibility filter, a TRADIFI_PERPETUAL symbol being excluded, excluded-asset normalization, duplicate and empty symbol identities, and missing or invalid PRICE_FILTER/tickSize; tests pass."
       ],
       "priority": 7,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-002."
     },
     {
