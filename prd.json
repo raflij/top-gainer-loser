@@ -197,7 +197,7 @@
         "Unit tests verify exact top-5/bottom-5 selection, tie ordering, distinct membership, the exactly-10 and fewer-than-10 cases, stable recomputation, and preservation of unrounded Decimal values; tests pass."
       ],
       "priority": 11,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-006 (minimum pair count) and US-007."
     },
     {

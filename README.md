@@ -275,6 +275,27 @@ This check compares the close time of the market summary with the estimated
 Binance time. It is not proof that the last trade of every contract happened
 within the last five minutes.
 
+### The ranking of the ten contracts
+
+The ranking is built from the candidates of the round only. The order uses the
+raw 24 hour percentage change of the exchange, so no rounding happens before
+the report is written. Contracts with the same change are ordered by their
+symbol, so the same round always produces the same ranking whatever order the
+data arrived in.
+
+* The strongest group holds the five highest changes, ordered from the highest
+  change to the lowest.
+* The weakest group holds the five lowest changes, ordered from the lowest
+  change to the highest.
+* No contract appears in both groups and no contract appears twice.
+
+At least ten distinct contracts have to survive the filters. Fewer than that
+cancels the whole round and the reason is written to the log, so a report is
+never built from a partial market.
+
+Both groups describe a relative position inside the filtered 24 hour snapshot
+of the round. They are not a prediction of the next price movement.
+
 The traded value is the quote volume of the pair, expressed in USDT because
 only pairs that are quoted in USDT are monitored. The number of units of the
 underlying coin is never used as a substitute for it.
@@ -374,7 +395,8 @@ state store, the activity log, the startup sequence, the single-instance lock,
 the exit codes, the Binance request client, the official server time with the
 hourly schedule, the contract catalogue with its eligibility filter, the full
 market summary in a single request, the numeric filters that decide which
-contracts may be ranked, and the freshness bound that decides whether the
-summary of those candidates is recent enough described here are in place. The
-ranking, the report, the Telegram delivery, and the deployment runbook are
-delivered by the remaining scheduled work items.
+contracts may be ranked, the freshness bound that decides whether the
+summary of those candidates is recent enough, and the ranking of the five
+strongest and the five weakest contracts described here are in place. The
+report, the Telegram delivery, and the deployment runbook are delivered by the
+remaining scheduled work items.

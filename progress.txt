@@ -50,6 +50,10 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - The age of a candidate is `estimate_ms - closeTime` and must satisfy `-CLOCK_SKEW_TOLERANCE_MS <= age_ms <= max_data_age_minutes * 60 * 1000`. The tolerance is a code constant, the limit is a setting.
 - `openTime` and `closeTime` must be non-negative integer milliseconds with `openTime <= closeTime`. A bool, a float, a text, a missing value, and a negative number cancel the round with `main.FreshnessError`.
 - `main.SnapshotFreshness` records the smallest, the largest, and the median age of the candidates. The median uses `statistics.median`, so the middle of an even number of ages is the mean of the two middle values.
+- The ranking is `main.rank_candidates(candidates)`, a pure function over the candidates of the round. Fewer than `MIN_RANKED_PAIRS` distinct symbols raise `main.RankingError` and cancel the round.
+- The ranking order uses the raw `priceChangePercent` `Decimal`. Equal changes are ordered by the uppercase symbol and then by the raw symbol, so the result never depends on the locale or on the case of the symbol as the exchange sent it.
+- The strongest group is the first `TOP_N` of the descending order and the weakest group is the last `BOTTOM_N` of that same order re-sorted ascending, so the two groups never share a symbol.
+- `MonitorLogger.ranked_results(group, entries)` takes the group name, for example `strongest` or `weakest`, and records the raw values. The rounding and the display scale belong to the report.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -222,3 +226,21 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Gotchas encountered: on Windows the log file cannot be removed while the rotating handler still holds it. The test has to close the handler before the temporary folder is cleaned up, or the cleanup fails with a permission error.
   - Useful context: TASK-011 ranks the candidates and TASK-012 formats them. The candidate list that leaves `run_round()` is already free of stale and unusable records.
   - Useful context: the live smoke test still has to confirm that the observed close times of the exchange stay inside the one second tolerance, and that the recorded median age matches the real behaviour.
+
+## 2026-12-01 - TASK-011
+- Implemented the ranking of the ten contracts: `main.RankingError`, `main.MarketRanking`, `main.rank_candidates()`, the two order keys, and `main._ranked_entry()`. The round now ranks the candidates that survived the numeric filters and the freshness check, and logs both groups.
+- Fewer than `MIN_RANKED_PAIRS` (10) distinct symbols cancel the whole round with the reason `insufficient_ranked_pairs`, so no report is ever built from a partial market.
+- The strongest group holds the five highest changes ordered from the highest to the lowest, the weakest group holds the five lowest changes ordered from the lowest to the highest, and the two groups never share a symbol.
+- The order uses the raw `priceChangePercent` `Decimal`, so no rounding happens before the report. Equal changes are ordered by the uppercase symbol and then by the raw symbol, which keeps the result reproducible whatever order the data arrived in.
+- `MonitorLogger.ranked_results()` now takes the group name as its first argument, so the log states whether a line belongs to the strongest or the weakest group. Both groups are labelled as relative positions inside the filtered 24 hour snapshot.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `CLAUDE.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.rank_candidates(candidates)` is a pure function over the candidates, so it can be covered without a client, exactly like `parse_exchange_info()`, `parse_market_snapshot()`, and `select_ranking_candidates()`.
+  - Patterns discovered: the ranking reuses `main.RankingCandidate`, which already carries the symbol, the tick size, the last price, the change, and the traded value. No new carrier type is needed for the report.
+  - Gotchas encountered: the minimum is counted over distinct symbols, not over the candidate list. A repeated symbol must not lower the count, because the contract catalogue already guarantees a unique identity per round.
+  - Gotchas encountered: the weakest group is taken from the tail of the descending order, not from the head of the ascending order. Taking the head of the ascending order would let the two groups share a symbol whenever fewer than ten contracts remain.
+  - Gotchas encountered: ordering by the uppercase symbol alone is not a total order, because two symbols can differ only in case. The raw symbol is used as the second key so the sort never depends on the input order.
+  - Gotchas encountered: `MonitorLogger.ranked_results()` changed its signature. Any later caller, including the report builder, has to pass the group name.
+  - Useful context: TASK-012 builds the report from `ranking.strongest` and `ranking.weakest`. The display scale of the price comes from the tick size that the candidate already carries, and the rounding belongs to the report.
+  - Useful context: the round still returns `EXIT_CODE_RUNTIME_FAILURE` because the report and the delivery are not in place yet.
+---

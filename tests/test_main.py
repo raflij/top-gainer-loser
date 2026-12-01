@@ -881,7 +881,8 @@ class LoggingTests(unittest.TestCase):
         setup.events.eligible_pair_count(300)
         setup.events.filtered_pair_count(120)
         setup.events.ranked_results(
-            [{"symbol": "BTCUSDT", "change": "+1.0%", "price": "1.00", "volume": "1.00"}]
+            "strongest",
+            [{"symbol": "BTCUSDT", "change": "+1.0%", "price": "1.00", "volume": "1.00"}],
         )
         setup.events.send_outcome("DELIVERED")
         setup.events.cancellation("exchange_info_invalid")
@@ -3956,6 +3957,356 @@ class FreshnessInTheRoundTests(unittest.TestCase):
         )
         content = self.log_content()
         self.assertIn("min_age_ms=2000", content)
+
+
+class RankingTests(unittest.TestCase):
+    """The five strongest and the five weakest contracts are selected."""
+
+    def candidate(self, symbol, change, price="64000.12", volume="123456789.12"):
+        """Build one ranking candidate."""
+        return main.RankingCandidate(
+            symbol=symbol,
+            tick_size=main.Decimal("0.00100000"),
+            last_price=main.Decimal(price),
+            price_change_percent=main.Decimal(change),
+            quote_volume=main.Decimal(volume),
+        )
+
+    def candidates(self, changes):
+        """Build the candidates of a round from a symbol to change mapping."""
+        return [
+            self.candidate(symbol, change)
+            for symbol, change in changes
+        ]
+
+    # -- the selection -----------------------------------------------------
+
+    def test_the_five_highest_changes_form_the_strongest_group(self):
+        ranking = main.rank_candidates(
+            self.candidates(
+                [
+                    ("A", "1"),
+                    ("B", "10"),
+                    ("C", "5"),
+                    ("D", "9"),
+                    ("E", "8"),
+                    ("F", "7"),
+                    ("G", "6"),
+                    ("H", "3"),
+                    ("I", "2"),
+                    ("J", "0"),
+                    ("K", "-1"),
+                ]
+            )
+        )
+        self.assertEqual(
+            [candidate.symbol for candidate in ranking.strongest],
+            ["B", "D", "E", "F", "G"],
+        )
+
+    def test_the_five_lowest_changes_form_the_weakest_group(self):
+        ranking = main.rank_candidates(
+            self.candidates(
+                [
+                    ("A", "1"),
+                    ("B", "10"),
+                    ("C", "5"),
+                    ("D", "9"),
+                    ("E", "8"),
+                    ("F", "7"),
+                    ("G", "6"),
+                    ("H", "3"),
+                    ("I", "2"),
+                    ("J", "0"),
+                    ("K", "-1"),
+                ]
+            )
+        )
+        self.assertEqual(
+            [candidate.symbol for candidate in ranking.weakest],
+            ["K", "J", "A", "I", "H"],
+        )
+
+    def test_the_strongest_group_is_ordered_from_high_to_low(self):
+        ranking = main.rank_candidates(
+            self.candidates([("S%02d" % index, str(index)) for index in range(12)])
+        )
+        changes = [candidate.price_change_percent for candidate in ranking.strongest]
+        self.assertEqual(changes, sorted(changes, reverse=True))
+
+    def test_the_weakest_group_is_ordered_from_low_to_high(self):
+        ranking = main.rank_candidates(
+            self.candidates([("S%02d" % index, str(index)) for index in range(12)])
+        )
+        changes = [candidate.price_change_percent for candidate in ranking.weakest]
+        self.assertEqual(changes, sorted(changes))
+
+    def test_no_symbol_appears_in_both_groups(self):
+        ranking = main.rank_candidates(
+            self.candidates([("S%02d" % index, str(index)) for index in range(12)])
+        )
+        strongest = {candidate.symbol for candidate in ranking.strongest}
+        weakest = {candidate.symbol for candidate in ranking.weakest}
+        self.assertEqual(strongest & weakest, set())
+
+    def test_no_symbol_appears_twice_in_a_group(self):
+        ranking = main.rank_candidates(
+            self.candidates([("S%02d" % index, str(index)) for index in range(12)])
+        )
+        for group in (ranking.strongest, ranking.weakest):
+            symbols = [candidate.symbol for candidate in group]
+            self.assertEqual(len(symbols), len(set(symbols)))
+
+    def test_a_symbol_is_never_ranked_twice_when_it_is_repeated(self):
+        ranking = main.rank_candidates(
+            self.candidates(
+                [
+                    ("A", "1"),
+                    ("B", "10"),
+                    ("C", "5"),
+                    ("D", "9"),
+                    ("E", "8"),
+                    ("F", "7"),
+                    ("G", "6"),
+                    ("H", "3"),
+                    ("I", "2"),
+                    ("J", "0"),
+                    ("A", "1"),
+                ]
+            )
+        )
+        symbols = [candidate.symbol for candidate in ranking.strongest]
+        symbols += [candidate.symbol for candidate in ranking.weakest]
+        self.assertEqual(len(symbols), len(set(symbols)))
+
+    # -- the tie ordering --------------------------------------------------
+
+    def test_equal_changes_are_ordered_alphabetically(self):
+        ranking = main.rank_candidates(
+            self.candidates(
+                [
+                    ("CCC", "5"),
+                    ("AAA", "5"),
+                    ("BBB", "5"),
+                    ("DDD", "4"),
+                    ("EEE", "3"),
+                    ("FFF", "2"),
+                    ("GGG", "1"),
+                    ("HHH", "0"),
+                    ("III", "-1"),
+                    ("JJJ", "-2"),
+                    ("KKK", "-3"),
+                ]
+            )
+        )
+        self.assertEqual(
+            [candidate.symbol for candidate in ranking.strongest],
+            ["AAA", "BBB", "CCC", "DDD", "EEE"],
+        )
+        self.assertEqual(
+            [candidate.symbol for candidate in ranking.weakest],
+            ["KKK", "JJJ", "III", "HHH", "GGG"],
+        )
+
+    def test_the_tie_order_uses_the_uppercase_symbol(self):
+        # Ordered by the raw symbol, "ABD" would come before "abc" because
+        # the uppercase letters sort first. Ordered by the uppercase form,
+        # "abc" comes first, so the order never depends on the case as the
+        # exchange sent it.
+        ranking = main.rank_candidates(
+            self.candidates(
+                [
+                    ("abc", "5"),
+                    ("ABD", "5"),
+                    ("AAA", "5"),
+                    ("BBB", "5"),
+                    ("CCC", "5"),
+                    ("DDD", "5"),
+                    ("EEE", "5"),
+                    ("FFF", "5"),
+                    ("GGG", "5"),
+                    ("HHH", "5"),
+                ]
+            )
+        )
+        self.assertEqual(
+            [candidate.symbol for candidate in ranking.strongest],
+            ["AAA", "abc", "ABD", "BBB", "CCC"],
+        )
+
+    # -- the minimum number of contracts -----------------------------------
+
+    def test_exactly_ten_contracts_are_ranked(self):
+        ranking = main.rank_candidates(
+            self.candidates([("S%02d" % index, str(index)) for index in range(10)])
+        )
+        self.assertEqual(len(ranking.strongest), 5)
+        self.assertEqual(len(ranking.weakest), 5)
+
+    def test_fewer_than_ten_contracts_cancel_the_round(self):
+        with self.assertRaises(main.RankingError) as raised:
+            main.rank_candidates(
+                self.candidates([("S%02d" % index, str(index)) for index in range(9)])
+            )
+        self.assertEqual(raised.exception.reason, "insufficient_ranked_pairs")
+
+    def test_nine_distinct_symbols_cancel_the_round_even_with_a_repeated_one(self):
+        candidates = self.candidates(
+            [("S%02d" % index, str(index)) for index in range(9)]
+        )
+        candidates.append(candidates[0])
+        with self.assertRaises(main.RankingError):
+            main.rank_candidates(candidates)
+
+    def test_the_cancellation_reason_carries_the_counts(self):
+        with self.assertRaises(main.RankingError) as raised:
+            main.rank_candidates(self.candidates([("A", "1")]))
+        self.assertIn("count=1", raised.exception.detail)
+        self.assertIn("required=10", raised.exception.detail)
+
+    # -- the values --------------------------------------------------------
+
+    def test_the_ranking_keeps_the_unrounded_decimal_values(self):
+        candidate = self.candidate("A", "1.23456789")
+        ranking = main.rank_candidates(
+            self.candidates([("S%02d" % index, str(index)) for index in range(9)])
+            + [candidate]
+        )
+        strongest = {entry.symbol: entry for entry in ranking.strongest}
+        weakest = {entry.symbol: entry for entry in ranking.weakest}
+        found = strongest.get("A") or weakest.get("A")
+        self.assertEqual(found.price_change_percent, main.Decimal("1.23456789"))
+        self.assertEqual(found.last_price, main.Decimal("64000.12"))
+        self.assertEqual(found.quote_volume, main.Decimal("123456789.12"))
+        self.assertEqual(found.tick_size, main.Decimal("0.00100000"))
+
+    def test_the_ranking_is_stable_whatever_order_the_candidates_arrive_in(self):
+        ordered = self.candidates([("S%02d" % index, str(index)) for index in range(12)])
+        reversed_order = list(reversed(ordered))
+        first = main.rank_candidates(ordered)
+        second = main.rank_candidates(reversed_order)
+        self.assertEqual(first.strongest, second.strongest)
+        self.assertEqual(first.weakest, second.weakest)
+
+    def test_the_ranking_is_recomputed_the_same_way_for_the_same_candidates(self):
+        candidates = self.candidates(
+            [("S%02d" % index, str(index)) for index in range(12)]
+        )
+        first = main.rank_candidates(candidates)
+        second = main.rank_candidates(candidates)
+        self.assertEqual(first, second)
+
+
+class RankingInTheRoundTests(unittest.TestCase):
+    """The round ranks the candidates of the current round."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.store = main.RuntimeStateStore(
+            path=self.directory / "state.json", state=main.RuntimeState()
+        )
+        main.write_state(self.directory / "state.json", self.store.state)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def round_with(self, *entries):
+        """Run one round against the given ticker records."""
+        session = FakeSession(
+            [
+                FakeResponse(
+                    payload={
+                        "symbols": [
+                            exchange_info_symbol(symbol=entry["symbol"]) for entry in entries
+                        ]
+                    }
+                ),
+                FakeResponse(payload=list(entries)),
+            ]
+        )
+        client = main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=session,
+            monotonic=lambda: 1000.0,
+            utc_now=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            sleep=lambda seconds: None,
+        )
+        context = main.RunContext(
+            options=main.RunOptions(once=True),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        code = main.run_round(context, main.BinanceTime(1796119200000, 1000.0))
+        return code, session
+
+    def log_content(self):
+        self.remove_handlers()
+        return (self.directory / "logs" / "market-monitor.log").read_text(
+            encoding="utf-8"
+        )
+
+    def entries(self, count):
+        """Build ticker records with a distinct change for every contract."""
+        return [
+            ticker_entry(
+                symbol="S%02dUSDT" % index,
+                price_change_percent=str(index),
+                quote_volume="20000000",
+                close_time=1796119200000,
+            )
+            for index in range(count)
+        ]
+
+    def test_a_round_with_ten_contracts_is_ranked(self):
+        code, session = self.round_with(*self.entries(10))
+        self.assertEqual(len(session.calls), 2)
+        content = self.log_content()
+        self.assertIn("group=strongest", content)
+        self.assertIn("group=weakest", content)
+        self.assertIn("symbol=S09USDT", content)
+        self.assertIn("symbol=S00USDT", content)
+
+    def test_a_round_with_nine_contracts_cancels_the_round(self):
+        code, session = self.round_with(*self.entries(9))
+        self.assertEqual(len(session.calls), 2)
+        content = self.log_content()
+        self.assertIn("round cancelled", content)
+        self.assertIn("insufficient_ranked_pairs", content)
+        self.assertNotIn("group=strongest", content)
+
+    def test_the_round_sends_no_later_request_after_the_cancellation(self):
+        code, session = self.round_with(*self.entries(9))
+        self.assertEqual(len(session.calls), 2)
 
 
 if __name__ == "__main__":

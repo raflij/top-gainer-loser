@@ -733,18 +733,21 @@ class MonitorLogger:
             ),
         )
 
-    def ranked_results(self, entries: Sequence[Dict[str, str]]) -> None:
-        """Record the ranked contracts.
+    def ranked_results(self, group: str, entries: Sequence[Dict[str, str]]) -> None:
+        """Record the ranked contracts of one group.
 
-        Every entry carries the symbol and the already formatted change,
-        price, and volume. Raw request or response text is never accepted.
+        The group names the relative position inside the filtered 24 hour
+        snapshot of the round, for example ``strongest`` or ``weakest``. Every
+        entry carries the symbol and the change, price, and volume. Raw
+        request or response text is never accepted.
         """
         for position, entry in enumerate(entries, start=1):
             self._write(
                 logging.INFO,
                 "ranked result",
-                "position=%d symbol=%s change=%s price=%s volume=%s"
+                "group=%s position=%d symbol=%s change=%s price=%s volume=%s"
                 % (
+                    group,
                     position,
                     entry.get("symbol", ""),
                     entry.get("change", ""),
@@ -1920,6 +1923,94 @@ def check_snapshot_freshness(
 
 
 # ---------------------------------------------------------------------------
+# Ranking
+# ---------------------------------------------------------------------------
+
+
+class RankingError(BinanceError):
+    """The candidates of the round cannot form a ranking.
+
+    The round is cancelled. A report built from fewer distinct contracts than
+    the documented minimum would describe the market only partially.
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(("%s %s" % (reason, detail)).strip())
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class MarketRanking:
+    """The strongest and the weakest contracts of one round.
+
+    Both groups are relative positions inside the filtered 24 hour snapshot of
+    the round. They are never a prediction of the next price movement.
+    """
+
+    strongest: Tuple[RankingCandidate, ...]
+    weakest: Tuple[RankingCandidate, ...]
+
+
+def _change_descending(candidate: RankingCandidate) -> Tuple[Decimal, str, str]:
+    """Order key of the strongest group: the highest change comes first."""
+    return (
+        -candidate.price_change_percent,
+        candidate.symbol.upper(),
+        candidate.symbol,
+    )
+
+
+def _change_ascending(candidate: RankingCandidate) -> Tuple[Decimal, str, str]:
+    """Order key of the weakest group: the lowest change comes first."""
+    return (
+        candidate.price_change_percent,
+        candidate.symbol.upper(),
+        candidate.symbol,
+    )
+
+
+def rank_candidates(candidates: Sequence[RankingCandidate]) -> MarketRanking:
+    """Select the five strongest and the five weakest contracts of the round.
+
+    The raw percentage change orders the candidates, so every value stays
+    exact and the rounding belongs to the report. Equal changes are ordered by
+    the uppercase symbol, so the same round always produces the same ranking
+    whatever order the candidates arrive in.
+
+    The weakest group is taken from the contracts that are not in the
+    strongest group, so a contract never appears twice in the report. Fewer
+    distinct contracts than the documented minimum cancel the round.
+    """
+    unique: Dict[str, RankingCandidate] = {}
+    for candidate in candidates:
+        unique.setdefault(candidate.symbol, candidate)
+    if len(unique) < MIN_RANKED_PAIRS:
+        raise RankingError(
+            "insufficient_ranked_pairs",
+            "count=%d required=%d" % (len(unique), MIN_RANKED_PAIRS),
+        )
+    ordered = sorted(unique.values(), key=_change_descending)
+    strongest = tuple(ordered[:TOP_N])
+    weakest = tuple(sorted(ordered[-BOTTOM_N:], key=_change_ascending))
+    return MarketRanking(strongest=strongest, weakest=weakest)
+
+
+def _ranked_entry(candidate: RankingCandidate) -> Dict[str, str]:
+    """Render one ranked contract for the log.
+
+    The values are the raw decimals of the round. The rounding and the
+    display scale belong to the report.
+    """
+    return {
+        "symbol": candidate.symbol,
+        "change": str(candidate.price_change_percent),
+        "price": str(candidate.last_price),
+        "volume": str(candidate.quote_volume),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Single-instance lock
 # ---------------------------------------------------------------------------
 
@@ -2201,8 +2292,24 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
 
     context.events.snapshot_freshness(freshness)
 
-    # ponytail: the ranking, the report, and the delivery land with the later
-    # work items.
+    try:
+        ranking = rank_candidates(candidates)
+    except RankingError as error:
+        context.binance.cancel_round(error)
+        context.events.cancellation(
+            "ranking_unavailable",
+            "reason=%s" % error.reason,
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    context.events.ranked_results(
+        "strongest", [_ranked_entry(candidate) for candidate in ranking.strongest]
+    )
+    context.events.ranked_results(
+        "weakest", [_ranked_entry(candidate) for candidate in ranking.weakest]
+    )
+
+    # ponytail: the report and the delivery land with the later work items.
     context.events.info(
         "round pipeline unavailable",
         "mode=%s market_rows=%d candidates=%d"

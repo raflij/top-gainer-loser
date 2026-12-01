@@ -149,6 +149,25 @@ raises `main.ContractListError` for every unusable answer.
   age of the candidates. The median uses `statistics.median`, so the middle of
   an even number of ages is the mean of the two middle values.
 
+## Ranking
+
+- `main.rank_candidates(candidates)` is a pure function over the candidates of
+  the round, so it can be covered without a client, exactly like
+  `parse_exchange_info()` and `select_ranking_candidates()`.
+- Fewer than `MIN_RANKED_PAIRS` distinct symbols cancel the round with
+  `main.RankingError`. The count is over distinct symbols, so a repeated
+  symbol never lowers the count.
+- The order uses the raw `priceChangePercent` `Decimal`; no rounding happens
+  here. Equal changes are ordered by the uppercase symbol and then by the raw
+  symbol, so the result never depends on the locale or on the case of the
+  symbol as the exchange sent it.
+- The strongest group is the first `TOP_N` of the descending order; the
+  weakest group is the last `BOTTOM_N` of that same order, re-sorted
+  ascending. The two groups therefore never share a symbol.
+- `MonitorLogger.ranked_results(group, entries)` names the group, for example
+  `strongest` or `weakest`, and records the raw values. The rounding and the
+  display scale belong to the report.
+
 ## Startup order
 
 `main.start()` holds the fixed sequence: version guard, settings, secrets,
