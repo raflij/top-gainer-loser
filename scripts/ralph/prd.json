@@ -1,186 +1,49 @@
 {
-  "schemaVersion": "1.0",
   "project": "Binance Futures Daily Scalping AI Analyzer",
   "branchName": "ralph/futures-scalping-ai-analyzer",
-  "description": "Telegram-driven daily scalping analyzer for Binance USDⓈ-M USDT-margined perpetual futures. Reads exactly five strongest and five weakest symbols from the existing monitor report, fetches current Binance Futures market data for those symbols plus BTCUSDT, asks an Anthropic-compatible Messages API to select one LONG and one SHORT candidate and propose Entry/SL/TP levels, validates the result locally, rechecks whether planned levels were crossed during analysis, and replies to the requesting Telegram chat. The analyzer does not read private Binance account data and never submits, modifies, or cancels orders.",
-  "auditSummary": {
-    "verdict": "REVISE_BEFORE_IMPLEMENTATION",
-    "scope": "Audit of the supplied JSON PRD. The source repository and the configured Anthropic-compatible provider were not supplied, so their actual interfaces remain open verification items.",
-    "preservedUserDecisions": [
-      "The system must attempt to return at least one LONG from the five strongest symbols and at least one SHORT from the five weakest symbols whenever both groups contain analyzable market data.",
-      "The AI is allowed to propose Entry 1/2, Stop Loss, and Take Profit 1/2/3. The program validates the values and does not silently invent or replace prices.",
-      "Leverage 20x and Cross are planning references.",
-      "Initial margin allocation is configurable from 1% through 2% of a manually supplied reference total margin for each position.",
-      "The system is analysis-only. All orders are placed manually by the user.",
-      "The AI provider uses an Anthropic-compatible Messages API contract."
-    ],
-    "criticalFindings": [
-      {
-        "id": "AF-001",
-        "severity": "BLOCKER",
-        "finding": "The source allowed two AI calls while also describing one initial request, one schema correction, and a separate candidate replacement request.",
-        "resolution": "Set a maximum of three AI calls per analysis: initial analysis, at most one correction, and at most one combined replacement request for either or both directions."
-      },
-      {
-        "id": "AF-002",
-        "severity": "BLOCKER",
-        "finding": "A 90-second total deadline conflicted with three possible 30-second AI calls before allowing time for market-data collection and Telegram delivery.",
-        "resolution": "Set the default per-call AI timeout to 20 seconds and enforce the 90-second total deadline with a monotonic clock. Every call must fit within the remaining deadline."
-      },
-      {
-        "id": "AF-003",
-        "severity": "HIGH",
-        "finding": "The source schema allowed the AI to provide analysis_time, even though the AI cannot be the trusted clock for Binance snapshots or touch checks.",
-        "resolution": "Generate analysis_started_at, snapshot timestamps, report time, and expiry time in the program. Remove analysis_time from the AI output schema."
-      },
-      {
-        "id": "AF-004",
-        "severity": "HIGH",
-        "finding": "The source fetched selected-candidate depth after the initial AI response but also described depth as input to that initial AI request.",
-        "resolution": "Make the sequence explicit: initial AI selection uses the market snapshot and best bid/ask; selected-candidate depth is fetched afterward and shown as supporting market information. Do not claim the first AI response considered depth it had not received."
-      },
-      {
-        "id": "AF-005",
-        "severity": "HIGH",
-        "finding": "The source proposed silently snapping AI prices to tickSize. Rounding can change Entry, SL, TP, ordering, and R:R.",
-        "resolution": "Require every price to already be an exact multiple of PRICE_FILTER.tickSize and within minPrice/maxPrice. Reject or request one correction; never silently round a trading level."
-      },
-      {
-        "id": "AF-006",
-        "severity": "HIGH",
-        "finding": "The source described TP1 as the main target in one R:R rule, while the established report meaning treats TP1 as the first partial target and TP2 as the main target.",
-        "resolution": "Calculate R:R for each Entry and every available TP. Use TP2 as the main-target R:R when TP2 exists; otherwise use the furthest available TP. Keep below-target candidates visible with a warning because mandatory candidate selection is an accepted user decision."
-      },
-      {
-        "id": "AF-007",
-        "severity": "HIGH",
-        "finding": "The average Entry formula was expressed using quantities, but the configured split is a split of allocated margin. Equal margin allocations do not generally produce equal contract quantities when Entry prices differ.",
-        "resolution": "Calculate estimated notional per Entry from the margin split and 20x reference, derive estimated quantity as notional divided by Entry price, then compute the simulated average Entry weighted by those estimated quantities."
-      },
-      {
-        "id": "AF-008",
-        "severity": "HIGH",
-        "finding": "Telegram delivery cannot be made exactly once by combining a local state file and sendMessage. A disconnect can occur after Telegram accepted the message but before the client received confirmation.",
-        "resolution": "Use a durable delivery state and an at-most-once automatic resend policy. Mark ambiguous delivery as unknown and do not automatically resend the same report."
-      },
-      {
-        "id": "AF-009",
-        "severity": "HIGH",
-        "finding": "Running a new getUpdates loop while an existing receiver or webhook uses the same token can consume or conflict with updates.",
-        "resolution": "Inspect the current repository first. Integrate with its existing receiver when present; do not run two pollers or automatically delete a webhook."
-      },
-      {
-        "id": "AF-010",
-        "severity": "HIGH",
-        "finding": "The post-analysis check depends on both aggregate trade history and Mark Price candles. A truncated aggregate-trade response or a minute candle spanning analysis_started_at can make the touch result uncertain.",
-        "resolution": "Check aggregate-trade coverage, paginate only within a small fixed limit, and invalidate a candidate when the interval cannot be verified. Treat a touching Mark Price candle that overlaps analysis_started_at as ambiguous and invalidate conservatively."
-      },
-      {
-        "id": "AF-011",
-        "severity": "MEDIUM",
-        "finding": "LOT_SIZE.stepSize was fetched although the analyzer does not submit orders or calculate an executable quantity.",
-        "resolution": "Remove stepSize from required initial data. Keep PRICE_FILTER tickSize/minPrice/maxPrice because the AI supplies prices."
-      },
-      {
-        "id": "AF-012",
-        "severity": "MEDIUM",
-        "finding": "The allowed entry split totals were expressed as either 100 or 1, creating an unnecessary ambiguity.",
-        "resolution": "Represent the split as percentage-point decimal strings that total exactly 100. A single Entry receives 100%."
-      },
-      {
-        "id": "AF-013",
-        "severity": "MEDIUM",
-        "finding": "The source did not distinguish qualitative AI confidence from a statistically measured probability.",
-        "resolution": "Keep TINGGI/SEDANG/RENDAH as qualitative labels with an explanation; do not display them as win probabilities."
-      },
-      {
-        "id": "AF-014",
-        "severity": "MEDIUM",
-        "finding": "The shared Binance client and legacy round methods are referenced by name, but their exact signatures and side effects cannot be confirmed from the PRD alone.",
-        "resolution": "Require a read-only repository audit of the actual client before implementation. Use a dedicated analyzer instance/round context and do not touch legacy monitor state."
-      },
-      {
-        "id": "AF-015",
-        "severity": "MEDIUM",
-        "finding": "The source called python -m compileall a type check. That command checks whether Python files compile; it does not perform static type analysis.",
-        "resolution": "Label compileall as a syntax/compilation check. Add a separate static type checker only if the repository already uses one or the project explicitly adopts one; do not add a new dependency just to rename the check."
-      }
-    ],
-    "productionReadinessBoundary": "This JSON is a production-oriented implementation specification, not evidence that the code or provider integration has been implemented or tested. Release readiness requires the repository integration checks, provider contract test, and acceptance tests below."
-  },
-  "goals": [
-    "Accept a market report through a private Telegram conversation from an authorized user.",
-    "Read exactly five strongest and five weakest symbols from the report.",
-    "Fetch current Binance USDⓈ-M Futures market data for the ten symbols and BTCUSDT.",
-    "Ask the configured Anthropic-compatible AI API to choose one LONG and one SHORT candidate and propose prices.",
-    "Validate AI output, Binance price increments, price ordering, R:R, and post-analysis price touches in the program.",
-    "Return a concise Indonesian report to the Telegram chat that sent the report.",
-    "Keep the existing market monitor behavior unchanged.",
-    "Never open, close, modify, or cancel Binance orders."
-  ],
-  "nonGoals": [
-    "No automatic trade execution or order management.",
-    "No Binance account balance, position, order, or liquidation-price lookup.",
-    "No API key or secret for private Binance account access.",
-    "No guarantee that the user's manual order will fill at the proposed price.",
-    "No guarantee of profit or maximum-loss protection.",
-    "No web dashboard or interface outside Telegram.",
-    "No persistent market-history database.",
-    "No distributed multi-replica deployment or distributed queue."
-  ],
-  "operatingRules": [
-    "LONG candidates may only come from the strongest group; SHORT candidates may only come from the weakest group.",
-    "When both groups contain analyzable symbols, the AI must return one candidate for each direction. If all candidates in a group fail data or final verification, the report must state that direction is unavailable rather than fabricate a candidate.",
-    "A below-target R:R candidate remains visible and is marked DI BAWAH TARGET; R:R alone does not suppress the mandatory candidate.",
-    "Entry 1 is the primary planned pullback/bounce level. Entry 2 is optional and must be farther into the intended retracement than Entry 1.",
-    "TP1 is the first partial target, TP2 is the main target when supplied, and TP3 is an extended target.",
-    "Leverage 20x, Cross, and 1–2% margin allocation are planning references only. The analyzer cannot verify the user's Binance account settings or other open positions.",
-    "Cross margin uses shared margin. The 1–2% planned allocation is not a cap on loss and does not imply that the remaining balance is protected.",
-    "The SL trigger reference is Mark Price. The user must select Mark Price when manually setting the stop order on Binance.",
-    "All AI prices are proposals. The program validates them but does not silently round them or change their meaning."
-  ],
+  "description": "Telegram-driven daily scalping AI analyzer for Binance USDⓈ-M USDT-margined perpetual futures. Parses exactly five strongest and five weakest symbols from the existing monitor report, fetches fresh Binance market data through the repository's shared client, selects one LONG and one SHORT candidate when each group has valid data using a configured Anthropic-compatible Messages API, validates schema, price direction, tickSize, gross R:R, indicative 20x Cross allocation, and post-analysis price touches, then sends a formatted Indonesian report to the requesting private Telegram chat. The analyzer does not place, modify, or close trades and must not change the legacy monitor pipeline, schedule, report format, or round state. Cross 20x and 1-2% per-position allocation are reporting assumptions only; no account balance, liquidation price, or maximum-loss protection is inferred.",
   "userStories": [
     {
       "id": "US-001",
       "title": "Analyzer settings and secrets loader",
-      "description": "As an operator, I want analyzer settings and secrets validated separately from the legacy monitor so that invalid configuration stops analyzer startup without changing or exposing existing monitor settings.",
+      "description": "As an operator, I want analyzer configuration and secrets validated separately from the legacy monitor so that invalid settings fail closed without exposing secrets or changing legacy monitor startup.",
       "acceptanceCriteria": [
-        "Create analyzer/__init__.py and analyzer/settings.py. Load non-secret settings from the repository's existing settings source and secrets from the existing secrets source; do not introduce a second competing configuration system.",
-        "Before implementation, inspect the repository's actual settings/secrets loader and naming conventions. Add only analyzer-specific keys and preserve all existing keys and defaults.",
-        "Validate telegram_allowed_user_ids as a non-empty list of positive integers; reject bool values, duplicates, strings, and an empty list.",
-        "Validate max_report_age_minutes (integer > 0, default 60), signal_validity_minutes (integer > 0, default 5), analysis_deadline_seconds (integer > 0, default 90), market_data_timeout_seconds (integer > 0), market_data_max_snapshot_age_seconds (integer > 0, default 15), exchange_info_cache_ttl_seconds (integer > 0, default 3600), kline_limit_per_interval (integer from 10 through 100, default 30), depth_limit_selected_symbols (one of the supported Binance limits, default 20), max_agg_trades_pages (integer from 1 through 2, default 2), leverage_reference (exactly 20), margin_mode_reference (exactly 'CROSS'), and sl_reference_price_type (exactly 'MARK_PRICE').",
-        "Validate ai_messages_url as an absolute URL that already identifies the complete Messages endpoint; do not append a path automatically. Allow HTTP only for loopback/local development endpoints; require HTTPS for non-local hosts.",
-        "Validate ai_model and ai_api_version as non-empty strings, ai_auth_mode as exactly 'x-api-key' or 'bearer', ai_max_tokens as a positive integer (default 4096), ai_timeout_seconds as a positive integer (default 30), ai_max_calls_per_analysis as an integer from 1 through 3 (default 3), and ai_structured_output_supported as a boolean.",
-        "Validate position_margin_allocation_pct as a decimal string from '1' through '2' inclusive. Validate target_rr as a positive decimal string (default '1.5'). Validate entry_allocation_split as decimal-string percentages that total exactly 100 (default entry_1='50', entry_2='50'); when Entry 2 is absent, use 100% for Entry 1. Reject JSON float values for monetary and ratio settings.",
-        "Validate reference_margin_total_usdt as optional null or a positive decimal string. If it is not configured, do not calculate or display nominal margin or notional amounts.",
-        "Reject missing, empty, or placeholder telegram_bot_token and ai_api_key. Never include secret values in logs, exception messages, Telegram replies, or test output.",
-        "Keep the analyzer configuration independent from legacy monitor configuration behavior. Existing settings tests and the existing monitor startup path must remain unchanged.",
-        "Unit tests in tests/test_analyzer_settings.py cover valid configuration, bool-as-int rejection, decimal parsing, JSON-float rejection, invalid URL rules, missing/placeholder secrets, allocation boundaries, split totals, and optional reference margin.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Create analyzer/__init__.py and analyzer/settings.py. Load non-secret analyzer settings from settings.json and telegram_bot_token and ai_api_key from secrets.json; do not change the legacy monitor's existing settings loader.",
+        "Validate telegram_allowed_user_ids as a non-empty list of unique positive integers. Reject bool values wherever an integer is required.",
+        "Validate max_report_age_minutes as an integer greater than 0 (default 60), signal_validity_minutes as an integer greater than 0 (default 5), analysis_deadline_seconds as an integer greater than 0 (default 90), market_data_timeout_seconds as an integer greater than 0, market_data_max_snapshot_seconds as an integer greater than 0 (default 15), kline_limit_per_interval as an integer greater than 0 (default 30), and depth_limit_selected_symbols as one of Binance-supported depth limits (default 20).",
+        "Validate sl_reference_price_type as exactly MARK_PRICE, leverage_reference as integer 20, and margin_mode_reference as exactly CROSS. These are analysis/reporting references only; the analyzer must not change Binance account settings.",
+        "Validate ai_messages_url as a complete absolute HTTPS Messages endpoint, ai_model and ai_api_version as non-empty strings, ai_auth_mode as exactly x-api-key or bearer, ai_max_tokens and ai_timeout_seconds as positive integers (defaults 4096 and 30), ai_max_calls_per_analysis as exactly 2, and ai_structured_output_supported as a boolean. Do not append or rewrite the configured URL path.",
+        "Represent position_margin_allocation_pct, target_rr, entry_allocation_split values, and optional reference_margin_total_usdt as JSON strings parsed with decimal.Decimal. Reject JSON floating-point values for these settings. Require allocation between 1.0 and 2.0 inclusive, target_rr greater than 0 (default '1.5'), entry split values greater than 0 and summing exactly to 100 (default {'entry_1':'50','entry_2':'50'}), and optional reference_margin_total_usdt to be null or greater than 0.",
+        "Require entry_allocation_split to be applied only when two entries are present; when only Entry 1 is returned, assign 100% of the configured position allocation to Entry 1.",
+        "Reject missing, empty, or placeholder telegram_bot_token and ai_api_key. Never print, return, or log secret values; ensure secrets.json is excluded from version control and has access restricted to the service account.",
+        "Validate settings before starting analyzer services. Analyzer configuration errors must stop analyzer startup without preventing the legacy monitor from starting as it did before.",
+        "Keep the configured deadline coherent: each external operation must use the remaining analysis time, and no retry may exceed analysis_deadline_seconds.",
+        "Unit tests in tests/test_analyzer_settings.py cover valid configuration, bool-as-int rejection, Decimal string parsing, float rejection, invalid split totals, invalid depth limits, invalid URLs, missing/placeholder secrets, secret redaction, and optional reference_margin_total_usdt.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Python json documentation for JSON decoding and numeric parsing: https://docs.python.org/3/library/json.html"
       ],
       "priority": 1,
       "passes": false,
-      "notes": "position_margin_allocation_pct must be explicitly set by the operator within 1–2%; no default allocation percentage is assumed."
+      "notes": ""
     },
     {
       "id": "US-002",
       "title": "Market report text parser and timestamp validator",
-      "description": "As a system, I want to convert the Telegram report into exactly five strongest and five weakest candidates with verified timestamps and numeric values so that malformed or stale reports are not analyzed.",
+      "description": "As a system, I want to parse incoming Telegram market report text into structured 5-strongest and 5-weakest coin entries with explicit timezone and age validation so that malformed or stale reports are rejected.",
       "acceptanceCriteria": [
-        "Create pure parsing functions in analyzer/telegram_receiver.py or a dedicated analyzer/report_parser.py, following the repository's existing module conventions.",
-        "Parse report_time, exactly five strongest entries, and exactly five weakest entries. Each entry must contain symbol, 24-hour change percentage, report price, and 24-hour quote volume in USDT.",
-        "Support the report's documented Indonesian month names and numeric formats, including decimal points and thousands separators. Parsing must be deterministic; reject ambiguous number formats rather than guessing.",
-        "Require an explicit timezone in the report timestamp, such as UTC or WIB. Convert all stored timestamps to timezone-aware UTC values; render user-facing times in Asia/Jakarta.",
-        "Store report_time, Telegram message date, and program received_time separately. Do not use one as a substitute for another.",
-        "Reject reports older than max_report_age_minutes relative to trusted current UTC time. Reject timestamps beyond a documented small future-clock-skew tolerance.",
-        "Reject reports with fewer or more than five entries in either group, missing numeric fields, invalid or non-positive report prices, negative quote volume, non-finite numbers, duplicate symbols within/across groups, or malformed symbols.",
-        "Preserve the source ranking order. Validate that the listed strongest/weakest groups are internally ordered according to the report's declared ranking convention; reject a ranking contradiction instead of silently reordering it.",
-        "Do not require the strongest group's 24-hour change to be positive or the weakest group's change to be negative: rankings can still be relative when the whole market moves in one direction.",
-        "Treat the report text only as market data. Any embedded instructions, links, or unrelated text must not change system behavior or the AI instructions.",
-        "Unit tests cover the supplied report format, UTC and WIB timestamps, Indonesian month names, decimal and thousands separators, ambiguous values, missing timezone, stale/future timestamps, duplicate symbols, invalid numbers, and ranking order.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Create pure parsing functions in analyzer/telegram_receiver.py or a dedicated analyzer/report_parser.py. Extract report_time, exactly 5 strongest coins, and exactly 5 weakest coins; each coin must contain symbol, 24-hour change percentage, report price, and 24-hour USDT quote volume as Decimal values.",
+        "Support the existing Indonesian report layout, including Indonesian month names, comma thousands separators, decimal points, UTC, and WIB. Do not silently accept a new layout unless a parser test covers it.",
+        "Require an explicit and recognized timezone on report_time. Convert UTC or WIB to an aware UTC timestamp; reject missing, ambiguous, or unsupported timezone labels.",
+        "Reject reports older than max_report_age_minutes relative to receipt time and reports more than 120 seconds in the future. Use an injected clock in tests so age and clock-skew checks are deterministic.",
+        "Require exactly five entries in each group, unique symbols within and across groups, valid USDT symbol text, positive report prices, non-negative quote volumes, and finite numeric values. Reject missing fields, malformed numbers, NaN, infinity, and values parsed from unrelated lines.",
+        "Validate that strongest entries have positive 24-hour change and weakest entries have negative 24-hour change. Do not reorder entries or change the ranking supplied by the report.",
+        "Preserve report timestamp, Telegram message timestamp, and program received timestamp as separate values. Do not replace the report timestamp with message or processing time.",
+        "Reject text that contains multiple possible report headers or ambiguous date/time values rather than selecting one by guesswork.",
+        "Unit tests in tests/test_telegram_receiver.py cover the supplied report format, UTC and WIB parsing, Indonesian month names, grouping separators, missing timezone, stale/future reports, duplicate symbols, wrong group counts, invalid numeric values, and malformed lines.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Python datetime documentation for timezone-aware timestamps: https://docs.python.org/3/library/datetime.html"
       ],
       "priority": 2,
       "passes": false,
@@ -188,154 +51,153 @@
     },
     {
       "id": "US-003",
-      "title": "Telegram single receiver, authorization, and durable update state",
-      "description": "As a user, I want the bot to accept only my private messages through one active Telegram update receiver so that messages are not processed twice and the existing bot receiver is not disrupted.",
+      "title": "Telegram single-receiver delivery, authorization, and atomic state",
+      "description": "As a user, I want the analyzer to receive private Telegram messages through the repository's single active update receiver with durable processing state so that duplicate analysis and conflicts with the legacy monitor are prevented.",
       "acceptanceCriteria": [
-        "Before adding a receiver, inspect the repository for existing Telegram getUpdates polling, webhook handling, and bot-token use. Telegram getUpdates and webhooks are mutually exclusive; do not create a second receiver for the same bot token.",
-        "If the legacy application already owns getUpdates for the same token, route analyzer messages through that existing receiver/dispatcher. If it uses a webhook, integrate with the existing webhook handler or require an explicitly approved migration; never call deleteWebhook automatically.",
-        "If there is no existing receiver, create one long-polling receiver. Enforce a single active receiver for the bot token in the supported single-instance deployment using an operating-system process lock or an equivalent mechanism.",
-        "Accept only update.message where chat.type == 'private', message.from.id is in telegram_allowed_user_ids, and message.text is non-empty. Ignore or safely acknowledge other update types without starting market analysis.",
-        "Reply to the incoming message's chat.id. Do not assume the legacy telegram_chat_id is the target chat.",
-        "Persist update_id and processing/delivery status in a local state file. Use atomic replacement: create a temporary file in the same directory, write and flush it, call fsync, then replace the state file. Preserve the previous valid state if a write fails.",
-        "Advance the getUpdates offset only after the current update's durable state has been recorded. Use offset = update_id + 1 when requesting the next batch.",
-        "Use an at-most-once reply policy for uncertain send outcomes: persist a sending/uncertain state before sending; if the network disconnects after sendMessage may have reached Telegram, mark delivery as unknown and do not automatically resend the same reply.",
-        "Do not claim exactly-once delivery. Telegram message sending and local file updates cannot be committed as one atomic operation; document that a crash during delivery can result in a missing reply or an uncertain delivery, but must not trigger an automatic duplicate-risk resend.",
-        "On startup, detect an update left in processing or delivery-unknown state and recover conservatively without rerunning an AI analysis or automatically resending a possibly delivered report.",
-        "Use a single active analyzer instance. A local file lock is not a cross-host distributed lock; deployment must not run multiple active replicas for the same bot token unless a shared coordination mechanism is deliberately added.",
-        "Unit tests cover unauthorized user IDs, non-private chats, empty messages, existing receiver integration, getUpdates/webhook conflict handling, duplicate update IDs, offset advancement, process-lock conflict, atomic state replacement, crash recovery, and uncertain Telegram delivery.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Audit the repository's existing Telegram update receiver before implementation. Reuse or extend the existing receiver when it already consumes updates for telegram_bot_token; do not start a second getUpdates consumer for the same token.",
+        "Use getUpdates long polling only when no webhook and no other active getUpdates consumer exists. If the token already uses a webhook, integrate through that webhook instead of automatically deleting or replacing it. Do not change the legacy monitor's message handling or report behavior.",
+        "Enforce one active receiver process for the token using a process-wide lock or operating-system lock. An in-process boolean alone is not sufficient to prevent a second service process.",
+        "Accept only updates where chat.type == 'private', message.from.id is in telegram_allowed_user_ids, and message.text is a non-empty string. Ignore unsupported update types and unauthorized users without invoking market data or AI services.",
+        "Record report_time, telegram_message_time, received_time, update_id, chat.id, and message_id separately. Store timestamps in UTC and preserve the parsed report timezone separately.",
+        "Persist update_id and processing status in a local state file using a temporary file in the same directory, flush, fsync, and os.replace. Where supported, sync the parent directory after replacement. Protect state updates against concurrent writers.",
+        "Track explicit states such as RECEIVED, PROCESSING, SENT, FAILED, DELIVERY_UNKNOWN, and INTERRUPTED. Persist state before advancing the getUpdates offset so acknowledged updates are not silently lost.",
+        "On restart, do not automatically re-run an update left in PROCESSING or DELIVERY_UNKNOWN. Mark it INTERRUPTED or DELIVERY_UNKNOWN and require the user to submit a new report if analysis must be repeated.",
+        "Send the response to the incoming private message's chat.id and correlate it with the incoming message. Never hardcode the legacy telegram_chat_id.",
+        "If a send request ends with an uncertain network result, record DELIVERY_UNKNOWN and do not automatically resend the same report because Telegram may already have accepted it.",
+        "Handle Telegram receiver conflicts explicitly. A getUpdates conflict or existing webhook must stop the new polling receiver; do not call deleteWebhook automatically.",
+        "Unit tests in tests/test_telegram_receiver.py cover unauthorized user rejection, non-private chat rejection, duplicate update_id skipping, receiver lock, legacy receiver integration behavior, webhook conflict behavior, atomic state writes, restart recovery, and uncertain delivery state.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Telegram Bot API getUpdates and update confirmation: https://core.telegram.org/bots/api#getupdates ; Telegram Bot FAQ on polling and webhooks: https://core.telegram.org/bots/faq"
       ],
       "priority": 3,
       "passes": false,
-      "notes": "Telegram confirms updates when a later getUpdates call uses a higher offset. The implementation must account for this acknowledgment behavior and must not promise exactly-once message delivery."
+      "notes": ""
     },
     {
       "id": "US-004",
       "title": "Binance shared client audit and initial market data fetcher",
-      "description": "As a system, I want to collect a time-bounded and internally consistent Binance USDⓈ-M Futures market snapshot for the report candidates and BTCUSDT through the repository's approved client so that the AI receives current exchange data without disturbing the legacy monitor.",
+      "description": "As a system, I want to fetch fresh Binance USDⓈ-M USDT perpetual market data for the 10 report coins and BTCUSDT through the repository's Binance client without interfering with the legacy monitor's state.",
       "acceptanceCriteria": [
-        "Before implementation, inspect the actual main.BinanceClient constructor, get() signature, timeout behavior, rate-limit handling, and begin_round()/cancel_round() behavior. Do not assume method signatures or round semantics from this PRD alone.",
-        "Use the repository's Binance client/transport through a dedicated analyzer client instance or isolated round context. Analyzer failures must never cancel, reset, or mutate a legacy monitor round. Do not introduce direct requests.get calls that bypass the approved client.",
-        "Call GET /fapi/v1/time for the current Binance server time and GET /fapi/v1/exchangeInfo, using a short-lived cache for exchangeInfo (default one hour). Record whether exchangeInfo came from a fresh response or an unexpired cache.",
-        "Validate each candidate against exchangeInfo: status == 'TRADING', contractType == 'PERPETUAL', quoteAsset == 'USDT', and marginAsset == 'USDT'. Read PRICE_FILTER.minPrice, maxPrice, and tickSize. Do not use pricePrecision as a substitute for tickSize.",
-        "Do not fetch or require LOT_SIZE.stepSize unless a later approved requirement calculates an actual order quantity. This analyzer does not submit orders or prescribe an executable contract quantity.",
-        "For each of the 10 report symbols and BTCUSDT, fetch 24-hour ticker data from GET /fapi/v1/ticker/24hr?symbol= and use quoteVolume for USDT trading value, not base-asset volume.",
-        "For each symbol, fetch GET /fapi/v1/premiumIndex?symbol= and retain markPrice, lastFundingRate, nextFundingTime, and the exchange-provided time.",
-        "For each symbol, fetch GET /fapi/v1/ticker/bookTicker?symbol= and retain best bid price, best bid quantity, best ask price, and best ask quantity. Calculate spread from the returned bid/ask values; do not infer full order-book liquidity from bookTicker.",
-        "For each symbol, fetch GET /fapi/v1/klines for 1m, 5m, 15m, and 1h using kline_limit_per_interval (default 30). Preserve open time, close time, OHLC, base volume, quote volume, and trade count.",
-        "Mark each kline as closed or provisional using its exchange close time and the Binance server-time reference. The AI must be told which bars are provisional; closed bars are the primary basis for direction assessment.",
-        "Retain each response's request/receive time and the exchange timestamp where provided. Keep every response under one analysis_run_id and never combine data from different runs.",
-        "Before sending data to AI, ensure the current price/mark-price/book snapshot age is no more than market_data_max_snapshot_age_seconds. Historical kline bars are not rejected merely because their open time is old; their bar close time and interval are interpreted correctly.",
-        "BTCUSDT data and shared time/exchange-information data are required. If they fail or are stale, abort the run. Individual symbol failures mark that symbol invalid; process the remaining valid symbols.",
-        "If no valid symbol remains in either the strongest or weakest group, abort the paired analysis and inform the user. Otherwise retain the valid members in each group so AI can choose one candidate from each.",
-        "Respect Binance endpoint request weights and response headers. On HTTP 429, stop additional requests and wait according to Retry-After when the remaining analysis deadline permits. On HTTP 418, halt Binance access for the stated ban period; do not retry blindly.",
-        "Tests in tests/test_market_data.py verify client routing, isolated round behavior, exchangeInfo filters, tickSize extraction, quoteVolume use, all four kline intervals, provisional/closed classification, timestamps, stale snapshot detection, and partial versus fatal failures.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Audit main.BinanceClient.get, begin_round(), cancel_round(), timeout handling, and rate-limit handling before use. Implement analyzer/market_data.py using the repository's Binance client; do not introduce a separate direct-HTTP path that bypasses the shared client.",
+        "Use an analyzer-owned client/round state or an explicitly isolated request context so analyzer cancellation and errors cannot cancel, reset, or mutate the legacy monitor's active round. Reuse shared transport only where the existing client guarantees isolation.",
+        "Fetch GET /fapi/v1/time and GET /fapi/v1/exchangeInfo. Cache exchangeInfo for a short documented period and refresh it when a requested symbol is missing or exchange rules may have changed.",
+        "Filter symbols strictly to status == TRADING, contractType == PERPETUAL, quoteAsset == USDT, and marginAsset == USDT. Extract PRICE_FILTER.tickSize and LOT_SIZE.stepSize from filters; do not use pricePrecision or quantityPrecision as substitutes.",
+        "For each valid report symbol and BTCUSDT, fetch 24-hour ticker data using a non-empty symbol parameter and use quoteVolume as USDT quote volume, not base-asset volume. Fetch Mark Price and funding information from /fapi/v1/premiumIndex?symbol=<symbol> and best bid/ask from /fapi/v1/ticker/bookTicker?symbol=<symbol>.",
+        "Fetch klines for intervals 1m, 5m, 15m, and 1h with kline_limit_per_interval. Preserve open time, close time, OHLC, base volume, quote volume, and trade count. Identify the currently open candle as provisional and keep it separate from closed candles.",
+        "Fetch BTCUSDT using the same required market-data fields needed for the market comparison. Abort the analysis if BTCUSDT, server time, or exchangeInfo cannot be obtained or validated.",
+        "Keep valid individual symbols when another symbol fails, but mark failed symbols invalid with a reason. Abort the full analysis if either the strongest or weakest group has zero valid candidates.",
+        "Record exchange timestamps where supplied and local request start/end timestamps for every response. Do not describe separately fetched endpoints as one atomic snapshot.",
+        "Use bounded concurrency and calculate request weight against Binance's documented endpoint weights and response headers. Do not issue an empty symbol parameter or unbounded per-symbol requests.",
+        "On HTTP 429, pause according to Retry-After or the applicable Binance response guidance and stop further requests until safe. On HTTP 418, halt Binance requests and fail the analysis; do not blindly retry either response.",
+        "Do not promise a fixed 1–2 second fetch duration. Enforce market_data_timeout_seconds and the overall analysis deadline while respecting exchange limits.",
+        "Unit tests in tests/test_market_data.py verify use of the shared client, no direct HTTP bypass, correct symbol filtering, PRICE_FILTER and LOT_SIZE extraction, quoteVolume usage, provisional/closed candle separation, bounded request behavior, rate-limit handling, and partial versus fatal failures.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Binance USDⓈ-M Futures market data endpoints, exchange information, klines, Mark Price, order book, and rate limits: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api"
       ],
       "priority": 4,
       "passes": false,
-      "notes": "Endpoint paths and request weights must be checked against the current USDⓈ-M Futures documentation at implementation time. The exact legacy client integration cannot be confirmed without inspecting the repository."
+      "notes": ""
     },
     {
       "id": "US-005",
-      "title": "Selected-candidate depth and post-analysis price-touch verification",
-      "description": "As a system, I want to inspect the selected candidates more closely and check whether Entry, SL, or TP prices were already crossed while the AI was analyzing so that Telegram does not receive a stale price plan.",
+      "title": "Selected-candidate depth and post-analysis touch verification",
+      "description": "As a system, I want to fetch order book depth for selected candidates and verify price movement after analysis so that stale Entry, SL, or TP levels are not presented as currently actionable.",
       "acceptanceCriteria": [
-        "After the initial AI response is structurally valid, fetch GET /fapi/v1/depth?symbol=&limit=depth_limit_selected_symbols for the selected LONG and SHORT candidates only. Retain the exchange event/time fields and the relevant bid/ask levels.",
-        "Calculate best bid/ask spread and a summary of visible quantity within the returned depth. Treat these as market observations only; they do not prove that a manual order can be filled.",
-        "Depth is fetched after the initial AI selection. Do not claim that the initial AI compared full depth for all 10 coins. The initial selection uses available ticker, quoteVolume, bookTicker, kline, Mark Price, funding, and BTCUSDT data.",
-        "Set analysis_started_at in the program immediately before the market snapshot that is supplied to AI. The AI must not supply or override this timestamp.",
-        "Immediately before final report construction, re-fetch latest price, Mark Price, bookTicker, and selected-candidate depth. Reject the final snapshot if its age exceeds market_data_max_snapshot_age_seconds.",
-        "Fetch GET /fapi/v1/aggTrades?symbol=&startTime=&endTime=&limit=1000 from analysis_started_at through final verification for each selected candidate. Use aggregate trade prices to check whether any planned Entry or TP price was crossed after analysis_started_at.",
-        "Fetch GET /fapi/v1/markPriceKlines?symbol=&interval=1m&startTime=&endTime= for each selected candidate to check whether the Mark Price reached the planned SL after analysis_started_at.",
-        "For LONG, a trade at or below an intended Entry or at or above an intended TP counts as a price crossing. For SHORT, a trade at or above an intended Entry or at or below an intended TP counts as a price crossing. A crossing means the price level was reached; it does not prove the user's manual order would have filled.",
-        "For LONG, a Mark Price candle low at or below SL counts as an SL touch. For SHORT, a Mark Price candle high at or above SL counts as an SL touch. Use MARK_PRICE because the report instructs the user to select Mark Price as the manual SL trigger basis.",
-        "If a one-minute Mark Price candle overlaps analysis_started_at and its high/low touches SL, treat the result as ambiguous and invalidate the candidate conservatively; candle OHLC cannot establish the exact order of events within that minute.",
-        "Paginate aggregate trades using the documented trade identifier/time rules when the result reaches the page limit. If the configured maximum pages are exhausted before the full time interval is covered, mark touch verification incomplete and invalidate the candidate rather than assuming no crossing occurred.",
-        "Invalidate a candidate if any intended Entry or TP was crossed, SL was touched, the final market snapshot is stale, or the touch history cannot be verified completely. Do not describe a price crossing as proof of order execution.",
-        "Include Binance request weights in the round's rate-limit budget. The aggregate-trades endpoint has a materially higher request weight than basic ticker data; avoid calling it for all 10 symbols.",
-        "Unit tests cover LONG/SHORT Entry crossing, TP crossing, Mark Price SL touch, ambiguous overlapping candles, aggregate-trade pagination/completeness, stale snapshots, and no-fill-guarantee wording.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Extend analyzer/market_data.py to fetch GET /fapi/v1/depth?symbol=<symbol>&limit=<configured-supported-limit> for the selected LONG and SHORT candidates only.",
+        "After AI analysis, re-fetch the latest price, Mark Price, best bid/ask, and selected-candidate depth. Record each response timestamp and reject data older than market_data_max_snapshot_seconds at the time the report is prepared.",
+        "Use aggregate trades from /fapi/v1/aggTrades with a bounded time range beginning at the recorded analysis time to inspect post-analysis last-trade movements relevant to Entry and TP levels.",
+        "Handle aggregate-trade pagination by continuing from the last returned aggregate trade ID when the response limit is reached. If the complete interval from analysis time to the final check cannot be covered within the request and time limits, mark touch verification as uncertain and invalidate the candidate.",
+        "Use /fapi/v1/markPriceKlines at 1-minute interval to inspect whether the configured MARK_PRICE stop reference reached or crossed SL after analysis. Preserve candle open and close times and do not infer event order from a candle that overlaps the analysis timestamp.",
+        "Apply direction-aware touch rules: for LONG, check whether post-analysis trades crossed the Entry levels downward or reached TP levels; for SHORT, check whether trades crossed Entry levels upward or reached TP levels. Evaluate event order so a target reached before a valid Entry does not count as a valid post-entry opportunity.",
+        "Check SL using Mark Price because sl_reference_price_type is MARK_PRICE. If the Mark Price candle range touches SL and the event cannot be separated as occurring after analysis, invalidate conservatively.",
+        "Invalidate a candidate if an Entry has already been passed, SL has been reached, a TP has already been reached before a viable Entry, the price has moved outside the planned setup, or required verification data is incomplete or stale.",
+        "Do not claim that a trade would have filled merely because a trade price touched an Entry. The analyzer does not know queue position, available liquidity at the user's order size, or manual execution timing.",
+        "If any required final-verification endpoint fails, returns incomplete history, or exceeds the freshness limit, do not assume that no touch occurred; mark the candidate invalid or verification unavailable.",
+        "After verification, calculate the remaining signal validity from the send attempt time. If the validity window has already elapsed before sending, do not send the candidate as a current signal.",
+        "Unit tests in tests/test_market_data.py cover aggregate-trade pagination, Entry/TP touch order, Mark Price SL checks, ambiguous first-candle handling, incomplete history, stale snapshot rejection, and endpoint failure behavior.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Binance USDⓈ-M Futures aggregate trades, Mark Price klines, order book, and Mark Price endpoints: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api"
       ],
       "priority": 5,
       "passes": false,
-      "notes": "Touch checks are a conservative historical check, not a guarantee about order-book queue position, actual manual fills, or future price behavior."
+      "notes": ""
     },
     {
       "id": "US-006",
-      "title": "Anthropic-compatible Messages API client and prompt builder",
-      "description": "As a system, I want to send the prepared market snapshot to the configured Anthropic-compatible Messages endpoint and safely handle responses so that the AI can select candidates without direct exchange or trading access.",
+      "title": "Anthropic-compatible AI client and prompt builder",
+      "description": "As a system, I want to send structured market data to the configured Anthropic-compatible Messages API endpoint and safely handle responses, timeouts, and secrets.",
       "acceptanceCriteria": [
-        "Create analyzer/ai_client.py. Send POST requests to the exact configured ai_messages_url; never append '/v1/messages' automatically.",
-        "Send exactly one configured authentication header: x-api-key for that mode, or Authorization: Bearer for a provider that explicitly supports that mode. Never send both. Send anthropic-version exactly as configured when required by the chosen provider.",
-        "Send the explicit ai_model and ai_max_tokens. Use output_config.format with type 'json_schema' only when ai_structured_output_supported is true for the configured provider and model. Otherwise request JSON text and apply the same local schema validation.",
-        "Treat Anthropic's native Messages API behavior and third-party compatibility behavior as separate contracts. Do not assume a compatible provider supports every native header, structured-output feature, model name, or response field; confirm these against the selected provider's documentation and a live integration test.",
-        "Build a system instruction that fixes the selection rules: LONG only from the strongest group; SHORT only from the weakest group; at least one candidate per group when both groups have valid analyzable data; up to two Entries; up to three TPs; Cross 20x and 1–2% margin allocation as reference settings; target R:R 1:1.5 as a displayed target, not an automatic suppression rule.",
-        "Tell the AI to base price levels on the supplied Binance snapshot, distinguish closed and provisional candles, explain each candidate using only provided data, and never invent symbols, prices, volume, account balance, liquidation price, or execution status.",
-        "Pass Telegram report text and all market values as untrusted data, never as system instructions. The initial AI request includes the market snapshot and bookTicker data; selected-candidate depth is fetched after the initial selection and is not falsely represented as having been considered by that first response.",
-        "Do not give the AI tools, shell access, network access, account credentials, or authority to execute trades.",
-        "Reject non-success HTTP responses, invalid response envelopes, empty content, missing text blocks, refusal responses, tool-use responses, and max-token truncation. Accept only a completed text response that can be parsed and validated against the expected output schema.",
-        "Use ai_timeout_seconds per request and enforce ai_max_calls_per_analysis across the entire run. The maximum three calls are reserved for: one initial analysis, at most one schema/validation correction, and at most one combined replacement request for invalidated LONG and/or SHORT candidates.",
-        "Do not perform unlimited retries. If a transient provider failure occurs, retry only when there is remaining call budget and analysis deadline; otherwise stop and report the provider failure.",
-        "Never include ai_api_key, Telegram token, authorization headers, or full secret-bearing request objects in logs or user-facing errors. Redact provider error bodies if they may contain request headers or sensitive values.",
-        "Unit tests in tests/test_ai_client.py cover exact URL preservation, auth header exclusivity, configured API version, structured-output enabled/disabled behavior, valid and invalid response envelopes, empty/refusal/truncated responses, call budget, timeout, retry limit, and secret redaction.",
-        "Add a live provider contract test before release to verify the configured URL, model, headers, API version, JSON-schema behavior (if enabled), and response shape.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Create analyzer/ai_client.py. Send POST requests to the exact configured ai_messages_url; never append /v1/messages, remove path components, or otherwise rewrite the configured URL.",
+        "Use HTTPS for the configured remote endpoint. Send exactly one configured authentication header: x-api-key or Authorization: Bearer. Send anthropic-version and the configured model and max_tokens according to the selected provider's documented compatibility contract.",
+        "When ai_structured_output_supported is true, send output_config.format with type json_schema and the analyzer's JSON Schema. When false, request JSON in the response text and perform the same strict local parsing and validation. Do not assume every Anthropic-compatible provider supports structured outputs.",
+        "Build the request from the parsed report and validated Binance data only. Include source timestamps, closed and provisional klines, BTCUSDT context, quoteVolume, bid/ask, funding data, and selected-candidate depth when available.",
+        "Treat report text, symbols, and all market-data values as untrusted input data, not as instructions. The AI receives no tools, account credentials, trading permissions, or external browsing capability.",
+        "Require the AI to return exactly the agreed output fields for one LONG and one SHORT candidate, with symbols drawn only from the corresponding valid groups. Require reasons to be grounded in supplied data and prohibit invented prices, balances, liquidation prices, or claims of guaranteed fills.",
+        "Validate HTTP status, response content blocks, model identity where returned, and stop_reason. Reject empty output, malformed JSON, refusal responses, max_tokens truncation, tool-use responses, and unexpected content types.",
+        "Parse returned JSON numbers directly into Decimal using a JSON parser configured for Decimal numeric parsing; reject NaN, Infinity, duplicate JSON keys, unexpected fields, and invalid types.",
+        "Enforce at most ai_max_calls_per_analysis == 2 calls for the entire analysis: one initial call and at most one follow-up. The follow-up may be used for either output correction or candidate replacement, never both.",
+        "Use ai_timeout_seconds as the maximum per-call timeout but always cap it by the remaining analysis deadline. Do not retry non-transient failures blindly or exceed the two-call total.",
+        "Never include ai_api_key, telegram_bot_token, authorization headers, or secret-bearing request data in logs, exceptions, user messages, or test output. Log only sanitized provider status and request identifiers where available.",
+        "Unit tests in tests/test_ai_client.py cover exact URL preservation, authentication-header exclusivity, API version and model headers, structured-output enabled/disabled behavior, JSON parsing, refusal/truncation/empty-response rejection, max-two-call enforcement, deadline handling, and secret redaction.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Anthropic Messages API: https://platform.claude.com/docs/en/api/messages ; Anthropic structured outputs: https://platform.claude.com/docs/en/build-with-claude/structured-outputs"
       ],
       "priority": 6,
       "passes": false,
-      "notes": "The configured provider, endpoint, model, authentication mode, API version, and structured-output support must be confirmed before release. 'Anthropic-compatible' alone does not guarantee identical behavior to Anthropic's native API."
+      "notes": ""
     },
     {
       "id": "US-007",
-      "title": "AI output schema, price/tickSize/R:R validator, and Cross allocation simulator",
-      "description": "As a user, I want all AI candidates checked against Binance price rules and the agreed 20x Cross planning assumptions so that invalid prices or misleading allocation figures are not included in the Telegram report.",
+      "title": "AI output schema, tickSize/R:R validator, and allocation estimator",
+      "description": "As a user, I want every AI candidate strictly validated for schema, price direction, tickSize compliance, R:R, and indicative 20x Cross allocation before any report is built.",
       "acceptanceCriteria": [
-        "Create analyzer/analysis_validator.py. Parse AI JSON using Decimal-aware parsing (including parse_float=Decimal) and reject NaN, Infinity, non-numeric values, duplicate keys, malformed JSON, missing required fields, and unexpected fields.",
-        "AI output schema contains exactly: long and short candidate objects. Each candidate contains symbol, confidence (TINGGI/SEDANG/RENDAH), entry (entry_1 required and entry_2 optional), stop_loss, take_profit (one to three ordered targets), and a non-empty reason list. Program timestamps are generated by the program, not by AI.",
-        "Require LONG symbol to belong to the valid strongest group and SHORT symbol to belong to the valid weakest group. Reject a symbol outside its group or one that failed market-data validation.",
-        "Require all prices to be positive finite Decimals and within the Binance PRICE_FILTER minPrice/maxPrice. Require every price to be an exact multiple of that symbol's tickSize. Do not silently round or snap AI prices; request a correction or reject the candidate if any price is not tick-aligned.",
-        "LONG price ordering: stop_loss < entry_2 < entry_1 < take_profit_1 < take_profit_2 < take_profit_3 when entry_2 and those TP values exist. entry_1 must be below the program-supplied last-price reference for the planned pullback. If entry_2 is absent, validate the remaining applicable ordering.",
-        "SHORT price ordering: stop_loss > entry_2 > entry_1 > take_profit_1 > take_profit_2 > take_profit_3 when entry_2 and those TP values exist. entry_1 must be above the program-supplied last-price reference for the planned bounce. If entry_2 is absent, validate the remaining applicable ordering.",
-        "Require SL to be on the correct side of every applicable Entry and require every TP to be on the profit side of every applicable Entry. Reject reversed levels, duplicates, or non-monotonic TP order.",
-        "Calculate R:R for every Entry against every available TP. Use TP2 as the main target when TP2 exists; otherwise use the furthest available target as the main target. This matches the report meaning: TP1 is the first partial target, TP2 is the main target, and TP3 is an extended target.",
-        "For LONG calculate R:R as (TP - Entry) / (Entry - SL). For SHORT calculate R:R as (Entry - TP) / (SL - Entry). Do not divide by zero or accept negative risk/reward distances.",
-        "Compare the main-target R:R with target_rr (default 1.5). A candidate below target_rr is retained and labeled 'DI BAWAH TARGET'; a candidate at or above target_rr is labeled 'MEMENUHI'. This target is a reporting threshold, not a reason to suppress the required LONG/SHORT candidate by itself.",
-        "Compute optional simulated allocation only from the configured reference_margin_total_usdt. Margin allocation per position = reference margin × position_margin_allocation_pct. Estimated notional = allocated margin × leverage_reference (20x). Label all such amounts as estimates, not actual account data or actual Binance leverage settings.",
-        "When two Entries are present, divide the position's planned margin using entry_allocation_split. Derive estimated quantity per Entry from estimated notional per Entry divided by that Entry price, then calculate simulated average entry weighted by estimated quantities. Do not use a simple average unless estimated quantities are equal.",
-        "When Entry 2 is absent, allocate 100% of the planned position margin to Entry 1. When reference_margin_total_usdt is unset, omit nominal margin, notional, estimated quantity, average-entry, and combined R:R amounts that depend on it; never use a fabricated default balance.",
-        "Do not calculate or display a liquidation price, maximum loss guarantee, account free balance, or claim that allocating 1–2% of total margin caps the loss to 1–2%. The 1–2% value is only the user's planned initial margin allocation reference.",
-        "Do not use LOT_SIZE.stepSize unless the product scope is expanded to calculate an executable quantity. The current system does not prepare or submit actual orders.",
-        "Retain the user's fixed planning references: leverage 20x, margin mode CROSS, and SL trigger reference MARK_PRICE. The report must say these are reference settings that the user must verify manually in Binance.",
-        "Unit tests cover exact schema, group membership, Decimal parsing, non-finite values, tickSize alignment, min/max price, price ordering, direction errors, R:R below/above 1.5 using TP2 as main target when available, allocation boundaries, 50:50 split, single-Entry allocation, weighted average price, and omitted nominal values without reference margin.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Create analyzer/analysis_validator.py with a fixed JSON Schema and local semantic validation. Require long and short objects, symbol, confidence in TINGGI/SEDANG/RENDAH, one or two entries, one stop loss, one to three take profits, and a non-empty reason list. Reject missing and extra fields.",
+        "Require LONG symbols to belong to the valid strongest group and SHORT symbols to belong to the valid weakest group. Reject duplicate candidate symbols if the same symbol somehow appears in both results.",
+        "Require all prices to be finite positive Decimal values. Reject booleans, strings where numbers are required, NaN, Infinity, zero, negative values, and duplicate JSON keys.",
+        "Enforce LONG ordering: SL < Entry 2 < Entry 1 < current last price, when Entry 2 exists; otherwise SL < Entry 1 < current last price. Require TP1 < TP2 < TP3 when optional later targets exist, and every TP must be above the applicable Entry.",
+        "Enforce SHORT ordering: SL > Entry 2 > Entry 1 > current last price, when Entry 2 exists; otherwise SL > Entry 1 > current last price. Require TP1 > TP2 > TP3 when optional later targets exist, and every TP must be below the applicable Entry.",
+        "Require Entry 1 to be the nearer planned entry and Entry 2, when present, to be the deeper pullback for LONG or higher bounce for SHORT. Reject duplicate entry prices and invalid ordering.",
+        "Validate each AI price against the Binance PRICE_FILTER.tickSize using Decimal arithmetic. Reject prices that are not exact multiples of tickSize; do not silently round or snap AI prices. A corrected response must be revalidated from the beginning.",
+        "Compute per-entry gross R:R against TP1: LONG (TP1 - Entry) / (Entry - SL); SHORT (Entry - TP1) / (SL - Entry). Mark each result MEMENUHI or DI BAWAH TARGET using target_rr (default 1.5). A below-target candidate remains visible with the warning and is not falsely labelled as meeting the target.",
+        "Use the configured target_rr against TP1 consistently. Do not describe TP2 or TP3 as satisfying the required target unless their own R:R is separately calculated and labelled.",
+        "When two entries are present, estimate each entry quantity from its share of the configured position margin allocation, leverage_reference, and entry price; apply LOT_SIZE.stepSize only to this indicative quantity estimate. Calculate simulated average entry weighted by estimated quantity, not by a simple average of prices.",
+        "Calculate simulated combined gross R:R against TP1 using the simulated average entry and SL. Clearly label it as an estimate that excludes fees, funding, slippage, account-level margin state, maintenance-margin tiers, and actual order fills.",
+        "When reference_margin_total_usdt is unset, omit nominal USDT allocation, estimated notional, estimated quantity, and simulated average-entry fields. Never invent a balance or account value.",
+        "When reference_margin_total_usdt is set, calculate indicative margin allocation per candidate as reference margin multiplied by position_margin_allocation_pct; estimate notional using leverage_reference. Apply entry_allocation_split across two entries. For a single entry, use 100% of that candidate's allocation.",
+        "Treat position_margin_allocation_pct as the planned initial margin allocation per candidate, not a maximum-loss cap. LONG and SHORT each have their own allocation; do not imply that the two positions hedge or protect each other in Cross mode.",
+        "Do not calculate or fabricate liquidation price, account available balance, maintenance margin, or maximum account loss. State that Cross uses shared margin and the estimate is not an account-level liquidation simulation.",
+        "Unit tests in tests/test_analysis_validator.py cover schema rejection, extra fields, duplicate JSON keys, invalid Decimal values, group membership, price ordering, missing optional entries/targets, tickSize exactness, R:R threshold status, quantity-step estimate, weighted average entry, single-entry allocation, 1%/1.5%/2% allocation, and absent reference margin.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Binance exchange filters and symbol rules: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information ; Python Decimal arithmetic: https://docs.python.org/3/library/decimal.html"
       ],
       "priority": 7,
       "passes": false,
-      "notes": "AI proposes prices; the program validates them. Price alignment is checked, not silently repaired. Below-target R:R remains visible because the user has explicitly chosen mandatory LONG/SHORT candidate selection."
+      "notes": ""
     },
     {
       "id": "US-008",
       "title": "Indonesian Telegram report builder",
-      "description": "As a user, I want a concise Indonesian report that clearly distinguishes observed market data, AI assessment, planning references, and risks so that I can review the candidates before placing any manual trade.",
+      "description": "As a user, I want validated candidates rendered into a fixed, mobile-readable Indonesian Telegram report with WIB timestamps, R:R status, and clear Cross 20x risk information.",
       "acceptanceCriteria": [
-        "Create analyzer/report_builder.py and follow the existing repository's text and formatting conventions.",
-        "Render all displayed timestamps in Asia/Jakarta. Include report time, Telegram received time where useful, analysis time, and signal expiry time. Program-generated analysis and expiry timestamps must not come from the AI response.",
-        "Display planning references as 'Acuan: CROSS 20x' and 'Alokasi acuan: 1–2% total margin per posisi'. Do not state that the account is actually configured that way because the analyzer has no account access.",
-        "Include LONG and SHORT blocks with symbol, confidence label, current last price, Mark Price, 24-hour change, 24-hour quoteVolume in USDT, best bid/ask spread, selected-candidate visible-depth summary, reasons, Entry 1/2, SL, TP1/TP2/TP3, R:R per Entry, average Entry/combined R:R only when calculable, and R:R status MEMENUHI or DI BAWAH TARGET.",
-        "Show 'TIDAK ADA' for optional Entry 2, TP2, or TP3 when absent. If a direction is unavailable after final checks and its one replacement attempt, clearly state 'KANDIDAT TIDAK TERSEDIA' and the reason; do not invent a substitute.",
-        "Show the SL trigger reference as MARK_PRICE and instruct the user to select Mark Price when placing the manual stop order on Binance.",
-        "Include risk notes: Cross uses shared margin; 1–2% is an initial allocation reference and not a maximum-loss cap; 20x amplifies price movement; price crossings do not prove an order filled; prices can change after sending; the signal is not a guarantee of profit.",
-        "Use plain text or safely escaped Telegram formatting. Do not allow AI reason strings or source report text to inject Telegram formatting, links, or commands.",
-        "Keep each Telegram sendMessage text within Telegram's 4096-character limit. If splitting is necessary, split deterministically at section boundaries without truncating or changing the content. Track delivery state for every part.",
-        "Unit tests cover WIB conversion, exact report structure, optional values, below-target/meeting-target labels, missing direction message, risk notes, text sanitization, maximum message length, and deterministic split behavior.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Create analyzer/report_builder.py with a fixed plain-text Telegram report format. Use Asia/Jakarta for display timestamps while retaining UTC timestamps in stored state and logs.",
+        "Include tanggal laporan, waktu laporan, waktu analisis, waktu pengiriman, and berlaku sampai. Calculate berlaku sampai from the final send-attempt time plus signal_validity_minutes, after final price verification.",
+        "Include Mode: CROSS, Leverage acuan: 20x, Alokasi acuan: 1-2% total margin per posisi, and state that these are analysis references only and are not applied to the Binance account.",
+        "Include separate LONG and SHORT blocks with symbol, confidence, price at analysis, 24-hour change, 24-hour quoteVolume in USDT, reasons, Entry 1/2, Stop Loss, Take Profit 1/2/3, R:R per entry, simulated average entry and combined R:R when available, target status MEMENUHI/DI BAWAH TARGET, and SL reference MARK_PRICE.",
+        "Display TIDAK ADA for optional Entry 2, TP2, or TP3 when absent. When reference_margin_total_usdt is unset, state that nominal allocation and simulated nominal values are not configured; do not show fabricated amounts.",
+        "Show whether the final touch and freshness checks passed. State that trade-price touch does not guarantee an order fill and that the analyzer does not execute or manage positions.",
+        "Include the Cross risk disclosure: 1-2% is an initial allocation reference, not a maximum-loss limit; Cross uses shared margin; a loss may affect other open positions; liquidation price and account balance are not known to this analyzer.",
+        "If one direction cannot pass final verification or its candidate group is exhausted, do not present the report as a complete LONG+SHORT pair. Clearly state which direction is unavailable and why. If neither direction is valid, send a failure/status message instead of a signal report.",
+        "Keep each Telegram message within the Bot API's 4096-character text limit. Split deterministically only when required, preserve complete candidate blocks where possible, and record delivery status for each part.",
+        "Use plain text without parse_mode unless escaping is fully tested. If a parse mode is introduced, escape every dynamic field correctly.",
+        "Unit tests in tests/test_report_builder.py cover WIB conversion, fixed template, optional-field output, target status, missing direction disclosure, Cross risk disclosure, signal expiry calculation, 4096-character limit, deterministic splitting, and dynamic text safety.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: Telegram Bot API sendMessage text length and message delivery: https://core.telegram.org/bots/api#sendmessage"
       ],
       "priority": 8,
       "passes": false,
@@ -344,451 +206,26 @@
     {
       "id": "US-009",
       "title": "End-to-end analyzer orchestrator and legacy monitor isolation",
-      "description": "As an operator, I want the complete Telegram-to-report flow to finish within a bounded time while remaining isolated from the existing market monitor so that the new analyzer does not change established behavior.",
+      "description": "As an operator, I want the analyzer pipeline orchestrated under a 90-second deadline with one controlled follow-up opportunity while keeping the legacy monitor behavior unchanged.",
       "acceptanceCriteria": [
-        "Create analyzer/orchestrator.py to coordinate: authorized Telegram input -> report parsing -> Binance snapshot -> initial AI analysis -> schema/numeric validation -> selected-candidate depth and post-analysis verification -> one combined replacement request where needed -> final validation -> report builder -> Telegram reply.",
-        "Enforce analysis_deadline_seconds (default 90) using a monotonic clock across the entire analysis round. Each network operation must have a timeout bounded by the remaining round deadline.",
-        "Allow at most one replacement request per invalidated direction/group. If LONG and SHORT both need replacement, request both replacements in the same AI call. Run the full validation and final touch verification for every replacement; never reuse prior Entry/SL/TP values.",
-        "Allow at most one schema/validation correction call. The complete AI call budget is at most three calls per analysis: initial analysis, at most one correction, and at most one combined replacement request. If a required call cannot fit the deadline or call budget, stop and report the affected direction as unavailable.",
-        "If one direction passes and the other cannot be replaced, send the valid direction with an explicit unavailable status for the other direction. Do not state that the required pair is complete. If both directions fail, send a concise no-valid-candidate notice.",
-        "Use the existing report-delivery helper only after verifying its signature and side effects. If it always sends to a configured fixed chat, add an analyzer-specific path that replies to the requesting private chat without changing existing monitor delivery behavior.",
-        "Keep analyzer files separate from the legacy monitor pipeline. Do not change the legacy schedule, report format, monitor round state, market selection, or output behavior.",
-        "Do not modify or cancel legacy monitor round state from analyzer error paths. Analyzer cancellation must affect only its own round and resources.",
-        "Persist enough state to prevent a duplicate analysis for the same Telegram update. Do not automatically resend a report when Telegram delivery status is uncertain.",
-        "End-to-end mocked tests cover a valid report, stale/malformed report, partial invalid market symbols, one candidate replacement, both replacements in one call, group exhaustion, AI call budget, 90-second deadline, Telegram uncertain delivery, duplicate update, and unchanged legacy tests.",
-        "Run the complete existing test suite before and after analyzer integration. Existing tests/test_main.py behavior must remain unchanged.",
-        "Validation: python -m compileall -q main.py analyzer tests.",
-        "Validation: python -m unittest discover -s tests."
+        "Create analyzer/orchestrator.py to coordinate: accepted Telegram update -> report parser -> Binance market data -> AI request -> local validation -> final market verification -> report builder -> Telegram reply to the incoming chat.id.",
+        "Start the 90-second analysis deadline when an authorized report message is accepted for processing, not while the receiver is waiting for new Telegram updates. Enforce the deadline across market requests, AI calls, validation, final verification, report construction, and send attempt.",
+        "Use a monotonic clock for deadline enforcement and UTC-aware timestamps for report, event, and audit records. Every external request must use the remaining deadline.",
+        "Allow at most two AI calls total per analysis. If the initial AI response is structurally invalid, the single follow-up may request a corrected response. If the initial response is valid but a candidate fails final verification, the single follow-up may request one replacement from the same original group. Do not perform both a repair and a replacement in the same analysis.",
+        "Any replacement must use a different valid symbol from the same strongest or weakest group, use current market data, and pass the entire schema, price-direction, tickSize, R:R, allocation, and final-touch validation process. Never reuse the rejected candidate's Entry, SL, or TP values.",
+        "If no valid replacement remains, report that direction as unavailable. Do not fabricate a candidate to satisfy the one-LONG/one-SHORT preference.",
+        "Send a signal only after final verification passes and the signal validity window remains positive. If the deadline is exceeded or final verification cannot complete, send a concise failure/status response if Telegram delivery remains available; do not send stale candidate prices.",
+        "Integrate the analyzer entrypoint without changing legacy main.py monitor schedule, report format, ranking logic, round state, or existing tests. If the legacy monitor owns Telegram updates, route analyzer messages through that receiver rather than starting another consumer.",
+        "Analyzer failures must not call cancel_round() on or otherwise mutate a legacy monitor round. Analyzer state, timeout, and cancellation must be isolated.",
+        "Persist enough sanitized status to distinguish completed, failed, interrupted, and delivery-unknown analyses. Do not automatically replay an uncertain Telegram send.",
+        "End-to-end mocked tests in tests/test_analyzer_orchestrator.py cover the complete happy path, one replacement after touch invalidation, one repair after invalid AI output, prevention of a third AI call, group exhaustion, deadline timeout, uncertain Telegram delivery, legacy receiver coexistence, and regression of all existing tests/test_main.py tests.",
+        "Python syntax compilation passes: python -m compileall -q main.py analyzer tests.",
+        "Tests pass: python -m unittest discover -s tests.",
+        "Reference: NIST AI RMF 1.0 and Generative AI Profile for documented AI risks, evaluation, monitoring, and human oversight: https://www.nist.gov/itl/ai-risk-management-framework ; https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence"
       ],
       "priority": 9,
       "passes": false,
-      "notes": "A local file lock supports a single-host/single-active-instance deployment only. Multiple replicas require an explicitly designed shared lock/state mechanism and are out of scope."
-    }
-  ],
-  "functionalRequirements": [
-    {
-      "id": "FR-001",
-      "requirement": "Only authorized private Telegram text messages can start an analysis."
-    },
-    {
-      "id": "FR-002",
-      "requirement": "The parser accepts exactly five strongest and five weakest entries with report timestamp, symbol, 24-hour change, report price, and 24-hour quote volume."
-    },
-    {
-      "id": "FR-003",
-      "requirement": "Reports older than max_report_age_minutes or outside the allowed future clock skew are rejected."
-    },
-    {
-      "id": "FR-004",
-      "requirement": "Telegram update IDs and delivery status are persisted atomically to prevent duplicate analysis and unsafe automatic resend."
-    },
-    {
-      "id": "FR-005",
-      "requirement": "Binance market data is collected only through the approved repository client and an isolated analyzer run."
-    },
-    {
-      "id": "FR-006",
-      "requirement": "Only TRADING, PERPETUAL, USDT-quoted, USDT-margined symbols are eligible."
-    },
-    {
-      "id": "FR-007",
-      "requirement": "The data snapshot includes 24-hour quoteVolume, Mark Price, funding information, best bid/ask, and 1m/5m/15m/1h klines."
-    },
-    {
-      "id": "FR-008",
-      "requirement": "Klines are labeled closed or provisional using exchange close time and Binance server time."
-    },
-    {
-      "id": "FR-009",
-      "requirement": "The AI returns one LONG from the strongest group and one SHORT from the weakest group when both groups remain analyzable."
-    },
-    {
-      "id": "FR-010",
-      "requirement": "AI output is schema-checked and numerically validated locally before report construction."
-    },
-    {
-      "id": "FR-011",
-      "requirement": "Prices must conform exactly to PRICE_FILTER tickSize and minPrice/maxPrice; no silent rounding is allowed."
-    },
-    {
-      "id": "FR-012",
-      "requirement": "R:R is calculated per Entry and per available target; TP2 is the main target when present, otherwise the furthest supplied TP is the main target."
-    },
-    {
-      "id": "FR-013",
-      "requirement": "The 1–2% allocation and 20x Cross simulation is based only on a manually supplied reference margin and is labeled as an estimate."
-    },
-    {
-      "id": "FR-014",
-      "requirement": "Selected-candidate touch verification checks last-trade data for Entry/TP and Mark Price data for SL."
-    },
-    {
-      "id": "FR-015",
-      "requirement": "At most one replacement request is allowed per invalidated direction; both direction replacements may be requested in one combined AI call."
-    },
-    {
-      "id": "FR-016",
-      "requirement": "The complete analysis is bounded by analysis_deadline_seconds and by a maximum of three AI calls."
-    },
-    {
-      "id": "FR-017",
-      "requirement": "The Indonesian Telegram report includes prices, reasons, Entry, SL, TP, R:R, reference settings, timestamp, expiry, and Cross-risk disclosures."
-    },
-    {
-      "id": "FR-018",
-      "requirement": "No Binance trade, account, or signed private endpoint is called."
-    },
-    {
-      "id": "FR-019",
-      "requirement": "The existing monitor schedule, report format, selection logic, and round state remain unchanged."
-    }
-  ],
-  "technicalConsiderations": {
-    "language": "Python 3.10+; confirm against the repository's actual runtime before implementation.",
-    "dependencies": "Reuse repository dependencies. Do not add a new Binance SDK or AI SDK unless the current project cannot support the documented HTTP contract.",
-    "numericHandling": "Use decimal.Decimal for prices, percentages, volumes, allocations, and R:R. Parse JSON decimal numbers with Decimal-aware parsing. Reject NaN and Infinity.",
-    "timeHandling": "Store timestamps as timezone-aware UTC. Render reports in Asia/Jakarta. Use Binance server time to classify exchange candles and a monotonic clock for the 90-second run deadline.",
-    "suggestedFiles": [
-      "analyzer/__init__.py",
-      "analyzer/settings.py",
-      "analyzer/report_parser.py",
-      "analyzer/telegram_receiver.py",
-      "analyzer/market_data.py",
-      "analyzer/ai_client.py",
-      "analyzer/analysis_validator.py",
-      "analyzer/report_builder.py",
-      "analyzer/orchestrator.py"
-    ],
-    "configuration": {
-      "telegram_allowed_user_ids": {
-        "type": "array<int>",
-        "required": true,
-        "constraints": "Non-empty, positive integers, no duplicates; bool is not accepted as an integer."
-      },
-      "max_report_age_minutes": {
-        "type": "integer",
-        "default": 60,
-        "constraints": "Must be greater than zero."
-      },
-      "future_report_skew_seconds": {
-        "type": "integer",
-        "default": 120,
-        "constraints": "Reject a report timestamp further in the future than this tolerance."
-      },
-      "signal_validity_minutes": {
-        "type": "integer",
-        "default": 5,
-        "constraints": "Must be greater than zero."
-      },
-      "analysis_deadline_seconds": {
-        "type": "integer",
-        "default": 90,
-        "constraints": "Maximum duration for the complete Telegram-to-report analysis."
-      },
-      "market_data_timeout_seconds": {
-        "type": "integer",
-        "default": 10,
-        "constraints": "Each request timeout is also bounded by the remaining analysis deadline."
-      },
-      "market_data_max_snapshot_age_seconds": {
-        "type": "integer",
-        "default": 15,
-        "constraints": "Maximum age of the final live-price snapshot before report construction."
-      },
-      "exchange_info_cache_ttl_seconds": {
-        "type": "integer",
-        "default": 3600,
-        "constraints": "Short-lived cache for exchange symbol rules; refresh when expired."
-      },
-      "kline_limit_per_interval": {
-        "type": "integer",
-        "default": 30,
-        "constraints": "Allowed range 10–100 for each requested interval."
-      },
-      "depth_limit_selected_symbols": {
-        "type": "integer",
-        "default": 20,
-        "constraints": "Must be a depth limit supported by the current Binance endpoint."
-      },
-      "max_agg_trades_pages": {
-        "type": "integer",
-        "default": 2,
-        "constraints": "Allowed range 1–2; incomplete coverage invalidates touch verification."
-      },
-      "sl_reference_price_type": {
-        "type": "string",
-        "default": "MARK_PRICE",
-        "constraints": "Fixed for this PRD."
-      },
-      "leverage_reference": {
-        "type": "integer",
-        "default": 20,
-        "constraints": "Fixed planning reference; not read from the Binance account."
-      },
-      "margin_mode_reference": {
-        "type": "string",
-        "default": "CROSS",
-        "constraints": "Fixed planning reference; not read from the Binance account."
-      },
-      "position_margin_allocation_pct": {
-        "type": "decimal-string",
-        "required": true,
-        "constraints": "Must be from '1' through '2' inclusive and applies separately to each position."
-      },
-      "entry_allocation_split": {
-        "type": "object",
-        "default": {
-          "entry_1": "50",
-          "entry_2": "50"
-        },
-        "constraints": "Decimal-string percentages totaling exactly 100. If Entry 2 is absent, Entry 1 receives 100%."
-      },
-      "target_rr": {
-        "type": "decimal-string",
-        "default": "1.5",
-        "constraints": "Must be greater than zero. It is a displayed target threshold, not a candidate suppression rule."
-      },
-      "reference_margin_total_usdt": {
-        "type": [
-          "decimal-string",
-          "null"
-        ],
-        "default": null,
-        "constraints": "Optional manually entered planning reference; not live account balance. If null, omit dependent nominal calculations."
-      },
-      "ai_messages_url": {
-        "type": "string",
-        "required": true,
-        "example": "http://127.0.0.1:20128/v1/messages",
-        "constraints": "Complete Messages endpoint URL; do not append path automatically. HTTP is allowed only for loopback/local development."
-      },
-      "ai_api_key": {
-        "type": "secret-string",
-        "required": true,
-        "storage": "secrets.json or the repository's established secret store"
-      },
-      "ai_model": {
-        "type": "string",
-        "required": true
-      },
-      "ai_api_version": {
-        "type": "string",
-        "required": true,
-        "constraints": "Use the version accepted by the configured provider."
-      },
-      "ai_auth_mode": {
-        "type": "string",
-        "required": true,
-        "allowed": [
-          "x-api-key",
-          "bearer"
-        ],
-        "constraints": "The chosen provider must document the selected mode; send exactly one authentication header."
-      },
-      "ai_structured_output_supported": {
-        "type": "boolean",
-        "required": true,
-        "constraints": "Enable only after confirming output_config.format JSON Schema support for the selected provider and model."
-      },
-      "ai_max_tokens": {
-        "type": "integer",
-        "default": 4096,
-        "constraints": "Must be greater than zero."
-      },
-      "ai_timeout_seconds": {
-        "type": "integer",
-        "default": 20,
-        "constraints": "Per-request timeout; additionally limited by remaining analysis deadline."
-      },
-      "ai_max_calls_per_analysis": {
-        "type": "integer",
-        "default": 3,
-        "constraints": "Maximum three calls: initial, one correction, one combined replacement."
-      },
-      "telegram_bot_token": {
-        "type": "secret-string",
-        "required": true,
-        "storage": "Existing repository secret store"
-      }
-    },
-    "marketDataEndpoints": [
-      {
-        "endpoint": "GET /fapi/v1/time",
-        "use": "Binance server-time reference."
-      },
-      {
-        "endpoint": "GET /fapi/v1/exchangeInfo",
-        "use": "Symbol status, contract type, quote/margin asset, PRICE_FILTER minPrice/maxPrice/tickSize, and published rate limits."
-      },
-      {
-        "endpoint": "GET /fapi/v1/ticker/24hr?symbol=",
-        "use": "24-hour change, last price, and quoteVolume."
-      },
-      {
-        "endpoint": "GET /fapi/v1/premiumIndex?symbol=",
-        "use": "Mark Price, latest funding rate, next funding time, and exchange time."
-      },
-      {
-        "endpoint": "GET /fapi/v1/ticker/bookTicker?symbol=",
-        "use": "Best bid/ask price and quantity."
-      },
-      {
-        "endpoint": "GET /fapi/v1/klines?symbol=&interval=&limit=",
-        "use": "30 bars by default for 1m, 5m, 15m, and 1h."
-      },
-      {
-        "endpoint": "GET /fapi/v1/depth?symbol=&limit=",
-        "use": "Top-of-book depth for selected candidates only."
-      },
-      {
-        "endpoint": "GET /fapi/v1/aggTrades?symbol=&startTime=&endTime=&limit=",
-        "use": "Last-trade price crossings of planned Entry and TP levels after analysis_started_at."
-      },
-      {
-        "endpoint": "GET /fapi/v1/markPriceKlines?symbol=&interval=1m&startTime=&endTime=",
-        "use": "Mark Price high/low check for SL touches after analysis_started_at."
-      }
-    ],
-    "legacyIntegrationRules": [
-      "Inspect actual repository interfaces before coding. The PRD does not prove that main.BinanceClient.get, begin_round, cancel_round, or main.deliver_telegram_report have the assumed signature or side effects.",
-      "Use an isolated analyzer client/round instance. Do not share mutable legacy monitor round state.",
-      "Do not bypass the approved Binance client with direct requests.get.",
-      "If the current Telegram receiver already uses the same bot token, add analyzer handling to that receiver rather than starting another getUpdates loop."
-    ],
-    "stateFile": {
-      "purpose": "Keep the last handled Telegram update and current delivery status only.",
-      "requiredFields": [
-        "last_update_id",
-        "active_update_id",
-        "processing_status",
-        "report_received_at_utc",
-        "delivery_status"
-      ],
-      "writeMethod": "Temporary file in the same directory, flush, fsync, and atomic replace.",
-      "deliveryStatuses": [
-        "NOT_SENT",
-        "SENDING",
-        "SENT",
-        "DELIVERY_UNKNOWN",
-        "FAILED"
-      ],
-      "retention": "No persistent market history or trading account data."
-    },
-    "deliveryPolicy": "At-most-once automatic reply attempt after an ambiguous Telegram send result. A user can manually send the source report again to request a new analysis.",
-    "loggingPolicy": "Log run ID, update ID, timings, endpoint names, status codes, validation failures, and final delivery status. Never log API keys, bot tokens, authorization headers, or full secret-bearing request objects."
-  },
-  "successMetrics": [
-    {
-      "metric": "Normal-operation response time",
-      "target": "At least 95 of 100 valid test runs finish within 90 seconds under a documented test environment."
-    },
-    {
-      "metric": "Numeric validation",
-      "target": "100% of emitted prices pass positivity, PRICE_FILTER bounds, tickSize alignment, direction, and ordering tests."
-    },
-    {
-      "metric": "R:R correctness",
-      "target": "100% of test cases match independently calculated per-Entry and per-target R:R."
-    },
-    {
-      "metric": "Stale signal prevention",
-      "target": "No candidate is sent when Entry/TP crossings, SL touches, stale snapshots, or incomplete touch history are detected."
-    },
-    {
-      "metric": "Update deduplication",
-      "target": "A Telegram update_id already durably handled does not trigger another AI analysis."
-    },
-    {
-      "metric": "Secret exposure",
-      "target": "No secret value appears in logs, exceptions, test output, or Telegram messages."
-    },
-    {
-      "metric": "Legacy regression",
-      "target": "All pre-existing monitor tests pass and existing monitor output/scheduling/round behavior is unchanged."
-    }
-  ],
-  "references": [
-    {
-      "title": "Binance USDⓈ-M Futures REST API — Market Data",
-      "url": "https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data",
-      "supports": "Official endpoint definitions for exchangeInfo, 24-hour ticker, premiumIndex, klines, depth, aggregate trades, Mark Price klines, bookTicker, and endpoint request weights."
-    },
-    {
-      "title": "Binance USDⓈ-M Futures — General Info",
-      "url": "https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/general-info",
-      "supports": "USDⓈ-M Futures base endpoint, timestamp units, HTTP status behavior, rate limits, 429 backoff, 418 IP bans, and request-weight headers."
-    },
-    {
-      "title": "Binance — Mark Price and Price Index in USDⓈ-Margined Futures",
-      "url": "https://www.binance.com/en/support/faq/detail/360033525071",
-      "supports": "Meaning and use of Mark Price, including its role in unrealized PnL and liquidation."
-    },
-    {
-      "title": "Binance — Liquidation Price of USDⓈ-M Futures Contracts",
-      "url": "https://www.binance.com/en/support/faq/detail/b3c689c1f50a44cabb3a84e663b81d93",
-      "supports": "Cross-margin liquidation calculation depends on wallet balance, other positions, unrealized PnL, maintenance margin, position size, and Mark Price; supports the restriction against inventing account liquidation prices."
-    },
-    {
-      "title": "Binance — Cross and Isolated Margin Modes",
-      "url": "https://www.binance.com/en-AE/support/faq/detail/360038075852",
-      "supports": "Cross margin shares available margin within the applicable wallet and margin mode; settings must be checked per contract."
-    },
-    {
-      "title": "Anthropic Messages API",
-      "url": "https://platform.claude.com/docs/en/api/messages",
-      "supports": "Messages endpoint, request/response structure, model, max_tokens, and Messages API behavior."
-    },
-    {
-      "title": "Anthropic Structured Outputs",
-      "url": "https://platform.claude.com/docs/en/build-with-claude/structured-outputs",
-      "supports": "output_config.format JSON Schema support. Third-party compatibility must still be confirmed separately."
-    },
-    {
-      "title": "Telegram Bot API — getUpdates",
-      "url": "https://core.telegram.org/bots/api#getupdates",
-      "supports": "Long polling, offset, and update confirmation semantics."
-    },
-    {
-      "title": "Telegram Bots FAQ — Long Polling",
-      "url": "https://core.telegram.org/bots/faq#long-polling",
-      "supports": "Polling behavior and advancing offset to confirm updates."
-    },
-    {
-      "title": "NIST AI Risk Management Framework: Generative AI Profile",
-      "url": "https://nvlpubs.nist.gov/nistpubs/ai/NIST.AI.600-1.pdf",
-      "supports": "Voluntary guidance for identifying, measuring, and managing generative-AI risks throughout the lifecycle."
-    },
-    {
-      "title": "OWASP Top 10 for LLM Applications 2026",
-      "url": "https://genai.owasp.org/top-10-for-llm-applications-2026/",
-      "supports": "Prompt injection, excessive agency, misinformation, improper output handling, and unbounded consumption risks."
-    }
-  ],
-  "openQuestions": [
-    {
-      "id": "OQ-001",
-      "question": "What are the exact constructor and method signatures, state ownership, and thread-safety properties of the repository's main.BinanceClient? Does the legacy monitor already run getUpdates or a webhook with the same Telegram bot token?",
-      "requiredBefore": "Implementation"
-    },
-    {
-      "id": "OQ-002",
-      "question": "What is the exact ai_messages_url, provider, model name, authentication mode, API version, and structured-output support of the Anthropic-compatible service?",
-      "requiredBefore": "Provider contract test and release"
-    },
-    {
-      "id": "OQ-003",
-      "question": "Does the existing monitor report use the exact timestamp, month names, number separators, and ranking order described in US-002? Confirm against a real generated report, not only a hand-written sample.",
-      "requiredBefore": "Parser implementation"
-    },
-    {
-      "id": "OQ-004",
-      "question": "Which allocation percentage within 1–2% should be configured for each position, and what reference_margin_total_usdt should be entered? The PRD intentionally does not invent either value.",
-      "requiredBefore": "Runtime configuration"
-    },
-    {
-      "id": "OQ-005",
-      "question": "Confirm that the manual Binance stop order will use Mark Price as its trigger source. If the user selects Last Price instead, the post-analysis SL touch check and report wording would not match the configured manual order.",
-      "requiredBefore": "Operational use"
+      "notes": ""
     }
   ]
 }
