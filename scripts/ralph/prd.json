@@ -55,7 +55,7 @@
         "Unit tests in tests/test_telegram_receiver.py cover authorization, non-private chats, duplicate update_id, OS lock/409 conflict handling, atomic state writes, bounded state pruning, restart recovery, reply_parameters, and DELIVERY_UNKNOWN."
       ],
       "priority": 3,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {

@@ -26,3 +26,13 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
   - Legacy `main.build_report()` formats prices without thousands separators and `Volume 24J` with US comma-thousands + period-decimal (`123,456,789.12`).
   - Note: Running `python -m unittest discover -s tests` hits a pre-existing slow/network routine test in `tests/test_main.py` (`waiting for the hour boundary | remaining_seconds=462.9`) and two `FF` failures in `tests/test_main.py`.
 ---
+
+## 2026-12-01 - US-003
+- Audited `main.py` Telegram usage (outbound `sendMessage` only; no existing `getUpdates` or webhook consumer).
+- Implemented `analyzer/telegram_receiver.py` with `TelegramReceiverLock`, `AnalyzerStateStore`, `TelegramReceiver`, `extract_authorized_message`, `load_analyzer_state`, `write_analyzer_state`, and `receiver_lock_path`.
+- Added unit tests in `tests/test_telegram_receiver.py` (7 tests covering private-chat & user authorization, bool rejection, exact `update_id` deduplication, `RECEIVED`-before-`next_offset` persistence, OS lockfile ownership, HTTP 409 conflict halt without `deleteWebhook`, atomic state writes with 1,000-record cap, restart recovery, `reply_parameters.message_id`, and `DELIVERY_UNKNOWN` without auto-retry + secret redaction).
+- Files changed: `analyzer/telegram_receiver.py`, `tests/test_telegram_receiver.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - `main.format_utc_timestamp()` outputs `+00:00` ISO-8601 strings (not `Z`), and `main.parse_utc_timestamp()` accepts both `+00:00` and `Z`.
+  - `main.classify_telegram_answer()` can be reused directly for `sendMessage` response classification without touching `main.py`.
+---
