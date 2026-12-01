@@ -269,7 +269,7 @@
         "Unit tests with fakes cover mode dispatch, immediate one-shot behavior, shared pipeline use, the three-request count, routine survival after a cancelled round and after a failed delivery, --once exit codes for each outcome, 429 wait handling, skipped boundaries, and the 418 halt exit; tests pass."
       ],
       "priority": 15,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-011, US-012, US-013; supports FR-21, FR-30 to FR-33, FR-42."
     },
     {

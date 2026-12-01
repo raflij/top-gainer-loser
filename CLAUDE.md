@@ -83,8 +83,12 @@ passed since then.
   never retries a halt; a rate limit is left to the stored wait of the client.
 - `main.fetch_server_time()` cancels the round when the payload is unusable.
   Call `client.cancel_round(error)` so no later request of that round is sent.
-- `main.run_round(context, binance_time)` is the single pipeline seam that
-  TASK-015 fills in. Both modes call it unchanged.
+- `main.run_round(context, binance_time)` is the single pipeline seam. It runs
+  the catalogue, the market summary, the numeric filters, the freshness check,
+  the ranking, the report build, and the delivery, and returns the exit code of
+  the round. Both modes call it unchanged. The start and end of the check are
+  recorded through `check_started` and `check_finished` events that wrap the
+  body of the round.
 
 ## Contract catalogue
 
@@ -225,9 +229,13 @@ request may precede the marker check. `main.main()` wraps it with the signal
 handling and the lock release.
 
 The round pipeline plugs in through the `Runner` seam that `main.main()`
-accepts. `run_once()` and `run_routine()` already read the official server
-time; `run_round(context, binance_time)` is the shared pipeline they both call
-and is still a placeholder until the pipeline work item lands.
+accepts. `run_once()` and `run_routine()` read the official server time and
+then call the shared pipeline `run_round(context, binance_time)`. The
+one-shot mode exits 0 only when delivery is confirmed and 1 for any
+cancelled round, failed delivery, or unconfirmed outcome. The routine loop
+continues after a cancelled round and waits out an active persisted 429
+wait before resuming at the first UTC hour boundary not earlier than the
+deadline.
 
 ## Testing tips
 

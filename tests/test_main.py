@@ -2665,6 +2665,72 @@ class ScheduleTests(unittest.TestCase):
             main.run_routine(context)
         self.assertEqual(len(waits), 2)
 
+    def test_the_routine_mode_survives_a_failed_delivery(self):
+        """A round that ends in a failed delivery is logged and the loop moves on."""
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=False),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        original = main.run_round
+        rounds = []
+
+        def record(context, binance_time):
+            rounds.append(binance_time)
+            if len(rounds) == 1:
+                return main.EXIT_CODE_RUNTIME_FAILURE
+            raise RoundLimitReached()
+
+        main.run_round = record
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        with self.assertRaises(RoundLimitReached):
+            main.run_routine(context)
+        self.assertEqual(len(rounds), 2)
+
+    def test_a_stored_rate_limit_resumes_at_the_first_boundary_not_earlier(self):
+        """A 429 wait that crosses an hour boundary is waited out, and the next
+        round starts at the first boundary not earlier than the deadline."""
+        session = FakeTimeSession(self.clock)
+        client = self.client(session)
+        context = main.RunContext(
+            options=main.RunOptions(once=False),
+            settings=self.settings,
+            secrets=self.secrets,
+            events=self.setup.events,
+            store=self.store,
+            binance=client,
+        )
+        # The stored deadline is 30 seconds after the first boundary. The
+        # client waits it out before the next request, so the next round
+        # starts at the boundary that follows the deadline.
+        deadline = self.clock.utc_now() + timedelta(minutes=60, seconds=30)
+        self.store.replace(next_fetch_not_before_utc=deadline)
+        deadline_ms = int(deadline.timestamp() * 1000)
+        expected_boundary = (deadline_ms // 3600000 + 1) * 3600000
+        original = main.run_round
+        rounds = []
+
+        def record(context, binance_time):
+            rounds.append(binance_time)
+            raise RoundLimitReached()
+
+        main.run_round = record
+        self.addCleanup(lambda: setattr(main, "run_round", original))
+        with self.assertRaises(RoundLimitReached):
+            main.run_routine(context)
+        # Exactly one round runs, and its server time is anchored at the
+        # boundary that follows the stored deadline.
+        self.assertEqual(len(rounds), 1)
+        # The round is anchored at the boundary that follows the stored
+        # deadline: the client waits out the deadline before the next request,
+        # and the scheduler then targets the first boundary after the fresh
+        # estimate, which is the boundary after the deadline.
+        self.assertEqual(rounds[0].server_time_ms, expected_boundary)
 
 def _raise_rate_limited(endpoint, params=None):
     raise main.BinanceRateLimited("binance_rate_limited", 30)
@@ -5129,5 +5195,145 @@ class TelegramRetryTests(unittest.TestCase):
         self.assertNotIn("api.telegram.org", content)
 
 
+class RunModeExitCodeTests(unittest.TestCase):
+    """The one-shot mode exits 0 only when delivery is confirmed, 1 otherwise."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token="123456789:AAH0aVeryLongTokenValue_0123456789",
+            telegram_chat_id="-1001234567890",
+        )
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.directory / "logs", console=False
+        )
+        self.addCleanup(self.remove_handlers)
+        self.store = main.RuntimeStateStore(
+            path=self.directory / "state.json", state=main.RuntimeState()
+        )
+        main.write_state(self.directory / "state.json", self.store.state)
+        self.clock = FakeClock(1796119200000)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def context_with(self, session=None, telegram_session=None):
+        """Build a one-shot context with an injectable Binance and Telegram session."""
+        the_session = session if session is not None else FakeTimeSession(self.clock)
+        client = main.BinanceClient(
+            self.settings,
+            self.store,
+            self.setup.events,
+            session=the_session,
+            monotonic=self.clock.monotonic_now,
+            utc_now=self.clock.utc_now,
+            sleep=self.clock.sleep,
+        )
+        return (
+            main.RunContext(
+                options=main.RunOptions(once=True),
+                settings=self.settings,
+                secrets=self.secrets,
+                events=self.setup.events,
+                store=self.store,
+                binance=client,
+                telegram_session=telegram_session,
+            ),
+            client,
+            the_session,
+        )
+
+    def full_market_session(self):
+        """A Binance session that returns 10 valid ticker records.
+
+        The catalogue carries the same ten symbols so the join succeeds.
+        """
+        symbols = [exchange_info_symbol(symbol="S%02dUSDT" % i) for i in range(10)]
+        tickers = [
+            ticker_entry(
+                symbol="S%02dUSDT" % i,
+                price_change_percent=str(i),
+                quote_volume="20000000",
+                close_time=1796119200000,
+            )
+            for i in range(10)
+        ]
+        return FakeSession(
+            [
+                FakeResponse(payload={"serverTime": 1796119200000}),
+                FakeResponse(payload={"symbols": symbols}),
+                FakeResponse(payload=tickers),
+            ]
+        )
+
+    def test_a_delivered_report_exits_zero(self):
+        session = self.full_market_session()
+        context, _, _ = self.context_with(
+            session=session, telegram_session=delivered_telegram_session()
+        )
+        code = main.run_once(context)
+        self.assertEqual(code, main.EXIT_CODE_SUCCESS)
+        self.assertEqual(len(session.calls), 3)
+
+    def test_a_failed_delivery_exits_one(self):
+        import requests
+
+        session = self.full_market_session()
+        telegram = TelegramPostSession()
+        telegram.add(FakeResponse(503, {"ok": False}))
+        context, _, _ = self.context_with(
+            session=session, telegram_session=telegram
+        )
+        code = main.run_once(context)
+        self.assertEqual(code, main.EXIT_CODE_RUNTIME_FAILURE)
+
+    def test_an_unconfirmed_delivery_exits_one(self):
+        import requests
+
+        session = self.full_market_session()
+        telegram = TelegramPostSession()
+        telegram.add(requests.exceptions.ReadTimeout())
+        context, _, _ = self.context_with(
+            session=session, telegram_session=telegram
+        )
+        code = main.run_once(context)
+        self.assertEqual(code, main.EXIT_CODE_RUNTIME_FAILURE)
+
+    def test_a_cancelled_round_exits_one(self):
+        """A round that fails before delivery exits 1, not 0."""
+        binance_session = FakeSession(
+            [
+                FakeResponse(payload={"serverTime": 1796119200000}),
+                FakeResponse(payload={"symbols": []}),
+            ]
+        )
+        context, _, _ = self.context_with(
+            session=binance_session,
+            telegram_session=delivered_telegram_session(),
+        )
+        code = main.run_once(context)
+        self.assertEqual(code, main.EXIT_CODE_RUNTIME_FAILURE)
+        # The round is cancelled at the catalogue, so no ticker request is sent.
+        self.assertEqual(len(binance_session.calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
+

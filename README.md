@@ -451,5 +451,8 @@ summary of those candidates is recent enough, the ranking of the five
 strongest and the five weakest contracts described here, the report that
 renders that ranking, the Telegram delivery with its retry policy that never
 crosses into the next hour, and the round pipeline that ties them together are
-in place. The deployment runbook is delivered by the remaining scheduled work
-items.
+in place. The two run modes share the same pipeline: the one-shot mode exits 0
+only when delivery is confirmed and 1 otherwise, and the routine loop
+continues after a cancelled round, waits out an active persisted 429 wait, and
+resumes at the first UTC hour boundary not earlier than the deadline. The
+deployment runbook is delivered by the remaining scheduled work items.

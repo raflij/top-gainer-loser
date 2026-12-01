@@ -2693,8 +2693,26 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
     The official time is already read and validated when this is reached. The
     contract catalogue and the full market summary are fetched here, so only
     the monitored contracts of the current round can reach the ranking. A
-    failure cancels the round and nothing is sent.
+    failure cancels the round and nothing is sent. The start and the end of
+    the check are recorded through the round events.
     """
+    mode = "once" if context.options.once else "routine"
+    reference_time = binance_time.reference_datetime()
+    started = context.binance.monotonic()
+    context.events.check_started(mode, format_report_timestamp(reference_time))
+    try:
+        code = _run_round_body(context, binance_time, reference_time)
+    finally:
+        context.events.check_finished(
+            "completed", context.binance.monotonic() - started
+        )
+    return code
+
+
+def _run_round_body(
+    context: RunContext, binance_time: BinanceTime, reference_time: datetime
+) -> int:
+    """The steps of a monitoring round, between the check start and end events."""
     try:
         contracts = fetch_eligible_contracts(
             context.binance, context.settings.excluded_assets
@@ -2766,10 +2784,8 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         "weakest", [_ranked_entry(candidate) for candidate in ranking.weakest]
     )
 
-    # The reference time of the report is the official server time of the
-    # round cut to the minute, so the header never depends on the wall clock
-    # of the computer.
-    reference_time = binance_time.reference_datetime()
+    # The reference time is the official server time of the round cut to the
+    # minute, so the header never depends on the wall clock of the computer.
     try:
         report = build_report(ranking, reference_time)
     except ReportError as error:
