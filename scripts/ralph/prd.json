@@ -145,7 +145,7 @@
         "Unit tests in tests/test_report_builder.py cover WIB conversion, issuance-derived expiry, one-entry and two-entry formatting (no dangling dashes), configured vs null nominal simulation block, partial-direction disclosure, failure status template, Cross risk disclosure, dynamic text sanitization, and <= 4096-char enforcement/splitting."
       ],
       "priority": 8,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {

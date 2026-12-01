@@ -77,3 +77,13 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
   - `AnalysisValidationError.errors` stores a tuple of concrete error strings that `orchestrator.py` (US-009) can pass directly to `build_repair_prompt(..., validation_errors=exc.errors)`.
   - High-precision `localcontext(prec=50)` avoids `InvalidOperation` or precision loss during `Decimal` modulo `tickSize` and `stepSize` round-down checks.
 ---
+
+## 2026-12-01 - US-008
+- Implemented `analyzer/report_builder.py` with `BuiltTelegramReport`, `build_signal_report`, `build_failure_report`, `to_wib`, `format_wib_date`, `format_wib_time`, `format_wib_datetime`, and `sanitize_dynamic_text`.
+- Enforced UTC-to-WIB (`UTC+7`) conversion, issuance-derived expiry, reporting-reference header notices, `(kualitatif, tidak terkalibrasi)` labeling, clean 1-entry (`Entry 2: TIDAK ADA`) vs 2-entry formatting, configured vs null nominal simulation blocks, partial-direction disclosure, mandatory 6-point Cross risk disclosure, secret redaction + control-char stripping, and `<= 4096`-char enforcement with deterministic 2-message splitting at the SHORT candidate boundary.
+- Added unit tests in `tests/test_report_builder.py` (6 tests covering WIB conversion, issuance expiry, 1-entry formatting, configured vs null nominal simulation, partial-direction disclosure, Cross risk block, failure status template, secret sanitization, and `<= 4096`-char splitting).
+- Files changed: `analyzer/report_builder.py`, `tests/test_report_builder.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - `WIB_TIMEZONE = timezone(timedelta(hours=7))` avoids Windows `ZoneInfo("Asia/Jakarta")` dependency on `tzdata` while matching `analyzer/report_parser.py`.
+  - `build_signal_report()` accepts `CandidateVerificationResult` directly and converts a failed verification (`passed=False`) into an unavailable direction block automatically.
+---
