@@ -74,7 +74,7 @@
         "Unit tests in tests/test_market_data.py cover shared-client isolation, exchangeInfo caching/filters (tickSize, stepSize, minQty/maxQty, MIN_NOTIONAL), quoteVolume usage, provisional candle separation, per-symbol vs fatal failures, and HTTP 429/418 handling."
       ],
       "priority": 4,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {

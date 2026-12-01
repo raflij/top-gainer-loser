@@ -34,5 +34,16 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
 - Files changed: `analyzer/telegram_receiver.py`, `tests/test_telegram_receiver.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
 - **Learnings for future iterations:**
   - `main.format_utc_timestamp()` outputs `+00:00` ISO-8601 strings (not `Z`), and `main.parse_utc_timestamp()` accepts both `+00:00` and `Z`.
+- `analyzer/market_data.py` wraps `main.BinanceClient` in `AnalyzerBinanceTransport` with a per-request `_InMemoryBinanceStateStore` and `SimpleNamespace(request_timeout_seconds=...)` so analyzer errors/429/418 never call `cancel_round()` on the legacy monitor client or mutate `state.json`.
   - `main.classify_telegram_answer()` can be reused directly for `sendMessage` response classification without touching `main.py`.
+---
+
+## 2026-12-01 - US-004
+- Audited `main.BinanceClient` (`get`, `begin_round`, `cancel_round`, `_handle_rate_limit`, `_handle_halt`) and implemented `analyzer/market_data.py` with `AnalyzerBinanceTransport`, `ExchangeInfoCache`, `parse_exchange_info_filters`, and `fetch_initial_market_data`.
+- Isolated analyzer requests using `_InMemoryBinanceStateStore` and per-request `main.BinanceClient` instances so analyzer errors, timeouts, 429s, or 418s never mutate legacy `state.json` or cancel the legacy monitor round.
+- Added unit tests in `tests/test_market_data.py` (9 tests covering shared-client isolation, 15-min `exchangeInfo` TTL cache, strict `PRICE_FILTER`/`LOT_SIZE`/`MIN_NOTIONAL` Decimal parsing, `quoteVolume` usage, provisional candle separation, per-symbol vs fatal failures, HTTP 429/418 handling, and deadline-capped timeouts).
+- Files changed: `analyzer/market_data.py`, `tests/test_market_data.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - `main.SecretRedactor` requires both `telegram_bot_token` and `telegram_chat_id`; `AnalyzerSecretRedactor` is duck-type compatible with `main.MonitorLogger` because `MonitorLogger` only calls `.redact(text)`.
+  - `AnalyzerBinanceTransport.get_json()` can be reused directly by US-005 for `/fapi/v1/depth`, `/fapi/v1/aggTrades`, and `/fapi/v1/markPriceKlines`.
 ---
