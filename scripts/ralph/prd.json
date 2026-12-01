@@ -18,7 +18,7 @@
         "Unit tests in tests/test_analyzer_settings.py cover valid defaults, bool-as-int rejection, Decimal string parsing, float rejection, cross-timeout bounds, locked invariants, invalid URLs/depth limits, secret validation/redaction, and optional reference_margin_total_usdt."
       ],
       "priority": 1,
-      "passes": false,
+      "passes": true,
       "notes": ""
     },
     {
