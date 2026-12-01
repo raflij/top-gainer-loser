@@ -390,7 +390,10 @@ class SecretsLoaderTests(unittest.TestCase):
         document = json.loads(
             (PROJECT_ROOT / "secrets.example.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(sorted(document), ["telegram_bot_token", "telegram_chat_id"])
+        self.assertEqual(
+            sorted(document),
+            ["ai_api_key", "telegram_bot_token", "telegram_chat_id"],
+        )
         for value in document.values():
             self.assertTrue(value.startswith("REPLACE_"))
 
@@ -646,7 +649,10 @@ class RepositoryFileTests(unittest.TestCase):
         secrets_example = json.loads(
             (PROJECT_ROOT / "secrets.example.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(sorted(secrets_example), ["telegram_bot_token", "telegram_chat_id"])
+        self.assertEqual(
+            sorted(secrets_example),
+            ["ai_api_key", "telegram_bot_token", "telegram_chat_id"],
+        )
         for value in secrets_example.values():
             self.assertTrue(value.startswith("REPLACE_"))
 

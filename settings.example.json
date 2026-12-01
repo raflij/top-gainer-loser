@@ -1,0 +1,35 @@
+{
+  "check_interval_minutes": 60,
+  "time_reference": "utc",
+  "min_quote_volume_usdt": 20000000,
+  "request_timeout_seconds": 15,
+  "max_retries": 3,
+  "retry_delays_seconds": [5, 10, 20],
+  "max_data_age_minutes": 5,
+  "log_retention_files": 7,
+  "excluded_assets": ["USDC", "STABLE"],
+  "analyzer": {
+    "telegram_allowed_user_ids": [123456789],
+    "ai_messages_url": "https://api.anthropic.com/v1/messages",
+    "ai_model": "claude-sonnet-4-20250514",
+    "ai_auth_mode": "x-api-key",
+    "ai_api_version": "2023-06-01",
+    "ai_max_tokens": 4096,
+    "ai_timeout_seconds": 30,
+    "ai_structured_output_supported": false,
+    "position_margin_allocation_pct": "1.5",
+    "target_rr": "1.5",
+    "entry_allocation_split": {
+      "entry_1": "50",
+      "entry_2": "50"
+    },
+    "reference_margin_total_usdt": null,
+    "max_report_age_minutes": 60,
+    "signal_validity_minutes": 5,
+    "analysis_deadline_seconds": 90,
+    "market_data_timeout_seconds": 25,
+    "market_data_max_snapshot_seconds": 15,
+    "kline_limit_per_interval": 30,
+    "depth_limit_selected_symbols": 20
+  }
+}

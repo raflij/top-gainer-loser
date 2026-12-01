@@ -48,8 +48,8 @@ from analyzer.settings import (
     AnalyzerSecretRedactor,
     AnalyzerSecrets,
     AnalyzerSettings,
-    load_analyzer_secrets,
-    load_analyzer_settings,
+    load_default_analyzer_secrets,
+    load_default_analyzer_settings,
     sanitize_analyzer_exception,
 )
 from analyzer.telegram_receiver import (
@@ -595,8 +595,8 @@ def run_analyzer_once(
     sleep: Callable[[float], None] = time.sleep,
 ) -> Tuple[AnalysisRunResult, ...]:
     """Poll Telegram once under single-process lock and process any authorized reports."""
-    cfg = settings or load_analyzer_settings()
-    sec = secrets or load_analyzer_secrets()
+    cfg = settings or load_default_analyzer_settings()
+    sec = secrets or load_default_analyzer_secrets()
     redactor = AnalyzerSecretRedactor(
         telegram_bot_token=sec.telegram_bot_token,
         ai_api_key=sec.ai_api_key,

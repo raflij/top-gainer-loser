@@ -462,6 +462,7 @@ class AIClient:
         payload: Dict[str, Any] = {
             "model": self._settings.ai_model,
             "max_tokens": self._settings.ai_max_tokens,
+            "stream": False,
             "system": system_prompt,
             "messages": [dict(msg) for msg in messages],
         }
@@ -570,6 +571,24 @@ class AIClient:
             request_id = envelope["id"].strip()
 
         stop_reason = envelope.get("stop_reason")
+        content_blocks = envelope.get("content")
+        # Support OpenAI-compatible chat.completion envelopes returned by some local proxies (e.g. 9router).
+        if stop_reason is None and content_blocks is None and isinstance(envelope.get("choices"), list):
+            choices = envelope["choices"]
+            if not choices or not isinstance(choices[0], dict):
+                raise AIResponseError("ai_empty_output", "envelope choices must be a non-empty list")
+            first_choice = choices[0]
+            finish_reason = first_choice.get("finish_reason")
+            stop_reason = {
+                "stop": "end_turn",
+                "length": "max_tokens",
+                "content_filter": "refusal",
+                "tool_calls": "tool_use",
+            }.get(finish_reason, finish_reason)
+            msg_obj = first_choice.get("message")
+            msg_text = msg_obj.get("content") if isinstance(msg_obj, dict) else None
+            content_blocks = [{"type": "text", "text": msg_text}] if isinstance(msg_text, str) else []
+
         self._log_response_metadata(
             call_number=call_number,
             response_model=response_model,
@@ -595,7 +614,6 @@ class AIClient:
                 f"expected stop_reason 'end_turn', got {stop_reason!r}",
             )
 
-        content_blocks = envelope.get("content")
         if not isinstance(content_blocks, list) or not content_blocks:
             raise AIResponseError(
                 "ai_empty_output",

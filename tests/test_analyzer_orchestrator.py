@@ -629,6 +629,17 @@ class OrchestratorTests(unittest.TestCase):
                     ai_session=_FakeAISession([]),
                 )
 
+    def test_run_analyzer_once_uses_default_loaders_when_omitted(self) -> None:
+        from analyzer.orchestrator import run_analyzer_cli
+
+        with mock.patch(
+            "analyzer.orchestrator.load_default_analyzer_settings",
+            side_effect=main.ConfigurationError("missing analyzer config"),
+        ) as mocked_settings:
+            exit_code = run_analyzer_cli()
+        mocked_settings.assert_called_once_with()
+        self.assertEqual(exit_code, main.EXIT_CODE_INVALID_CONFIGURATION)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -490,6 +490,31 @@ class TestAIClient(unittest.TestCase):
         self.assertNotIn(secrets.ai_api_key, str(ctx_exc.exception))
         self.assertIn("[REDACTED_API_KEY]", str(ctx_exc.exception))
 
+    def test_stream_false_and_chat_completion_envelope_support(self) -> None:
+        settings = _make_settings()
+        secrets = _make_secrets()
+        envelope = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "model": "gemini-4-hydrogen",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": _valid_ai_json_text()},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        session = _FakeSession([_FakeHttpResponse(200, envelope)])
+        client = AIClient(settings, secrets, session=session)
+        result = client.request_messages(
+            "s",
+            [{"role": "user", "content": "1"}],
+            remaining_deadline_seconds=10.0,
+        )
+        self.assertIs(session.calls[0]["json"]["stream"], False)
+        self.assertEqual(result.parsed_json["long"]["symbol"], "LONG1USDT")
+
 
 if __name__ == "__main__":
     unittest.main()

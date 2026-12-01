@@ -246,6 +246,7 @@ class AnalyzerSettingsTests(unittest.TestCase):
     def test_invalid_urls_depth_limits_and_kline_limits(self) -> None:
         for bad_url in (
             "http://api.example.com/v1/messages",
+            "ftp://127.0.0.1:20128/v1/messages",
             "https:///v1/messages",
             "https://api.example.com/v1/messages ",
             "",
@@ -256,6 +257,17 @@ class AnalyzerSettingsTests(unittest.TestCase):
                 path = _write_json(Path(tmp), "settings.json", doc)
                 with self.assertRaises(main.ConfigurationError):
                     load_analyzer_settings(path)
+
+        for loopback_url in (
+            "http://127.0.0.1:20128/v1/messages",
+            "http://localhost:20128/v1/messages",
+        ):
+            doc = _minimal_valid_settings()
+            doc["ai_messages_url"] = loopback_url
+            with tempfile.TemporaryDirectory() as tmp:
+                path = _write_json(Path(tmp), "settings.json", doc)
+                loaded = load_analyzer_settings(path)
+                self.assertEqual(loaded.ai_messages_url, loopback_url)
 
         for bad_depth in (0, 15, 2000):
             doc = _minimal_valid_settings()

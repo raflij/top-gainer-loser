@@ -220,10 +220,14 @@ def _validate_ai_messages_url(value: Any) -> str:
             "setting 'ai_messages_url' must not contain whitespace"
         )
     parsed = urlparse(value)
-    if parsed.scheme.lower() != "https":
-        raise main.ConfigurationError("setting 'ai_messages_url' must use HTTPS")
     if not parsed.netloc or not parsed.hostname:
         raise main.ConfigurationError("setting 'ai_messages_url' must include a valid host")
+    scheme = parsed.scheme.lower()
+    is_loopback = parsed.hostname.lower() in {"127.0.0.1", "localhost", "::1"}
+    if scheme != "https" and not (scheme == "http" and is_loopback):
+        raise main.ConfigurationError(
+            "setting 'ai_messages_url' must use HTTPS (HTTP allowed only for loopback)"
+        )
     # Preserve the exact URL and path verbatim.
     return value
 
