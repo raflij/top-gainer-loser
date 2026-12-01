@@ -87,3 +87,12 @@ Started: Tue Dec  1 08:31:34 SEAST 2026
   - `WIB_TIMEZONE = timezone(timedelta(hours=7))` avoids Windows `ZoneInfo("Asia/Jakarta")` dependency on `tzdata` while matching `analyzer/report_parser.py`.
   - `build_signal_report()` accepts `CandidateVerificationResult` directly and converts a failed verification (`passed=False`) into an unavailable direction block automatically.
 ---
+
+## 2026-12-01 - US-009
+- Implemented `analyzer/orchestrator.py` and `analyzer/__main__.py` with `process_authorized_message`, `run_analyzer_once`, `run_analyzer_cli`, and `AnalysisRunResult`.
+- Enforced single monotonic `analysis_deadline_seconds` timer across all steps, strict 2-call AI cap (repair-only OR replacement-only Call #2, never both, with group-exhaustion guard), conservative post-verification `issuance_time`, `RECEIVED -> PROCESSING -> SENT | FAILED | DELIVERY_UNKNOWN` state transitions, multi-message Telegram delivery support, and complete legacy `main.py` / `state.json` isolation.
+- Added end-to-end mocked tests in `tests/test_analyzer_orchestrator.py` (7 tests covering full LONG+SHORT success, repair-only Call #2 + third-call prevention, replacement-only Call #2, group exhaustion, deadline expiry, `DELIVERY_UNKNOWN` non-replay, and receiver 409 conflict halt).
+- Files changed: `analyzer/orchestrator.py`, `analyzer/__main__.py`, `tests/test_analyzer_orchestrator.py`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- **Learnings for future iterations:**
+  - `TelegramReceiver.deliver_reply()` transitions `PROCESSING` -> terminal on the first call, so 2-part split reports must send each part via `send_reply()` and commit the final state transition once all parts complete or on first failure/`DELIVERY_UNKNOWN`.
+---
