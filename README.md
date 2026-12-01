@@ -146,9 +146,52 @@ review itself is the owner's decision.
 | 2 | Invalid settings, secrets, or required state. |
 | 78 | Local halt after an HTTP 418 response from Binance. |
 
+## Startup sequence
+
+Every start follows the same fixed order, so a problem is always reported at
+the same point:
+
+1. The interpreter version is checked.
+2. The settings file is loaded and validated.
+3. The secrets file is loaded and validated.
+4. The runtime state file is loaded and validated.
+5. The stored HTTP 418 marker is checked.
+6. The single-instance lock is taken.
+7. The selected mode runs.
+
+No Binance request is made before the marker check has finished. When the
+marker is active the program stops with exit code 78, leaves the marker
+untouched, and makes no request at all, not even a request for the official
+server time. Only the owner can clear the marker after review, so a restart
+can never slip past a block.
+
+## The single-instance lock
+
+The program keeps one lock file in the project folder. The lock is taken
+without waiting: on Linux and macOS the whole file is locked, and on Windows
+the first byte of the file is locked. The lock is held for the whole life of
+the process and is given up automatically when the process ends, including
+when it is stopped by the operator.
+
+Both the single-shot mode and the routine mode use the same lock, so a
+manual check can never run beside the routine service. When another process
+already holds the lock, the new process runs no check at all and stops with
+exit code 1.
+
+The lock file holds no secret. It records the process number of the owner so
+that an operator can identify the process that holds it.
+
+## Stopping the program
+
+The routine service is stopped by the operating system, and a manual stop
+ends the program cleanly: the lock is given up and the exit code is 0. The
+signal that asks for this is handled by the program itself, so the log
+records the shutdown.
+
 ## Project status
 
 The program structure, settings validation, the secrets loader, the runtime
-state store, the activity log, and the runtime prerequisites described here
-are in place. The monitoring pipeline, Telegram delivery, and deployment
-runbook are delivered by the remaining scheduled work items.
+state store, the activity log, the startup sequence, the single-instance lock,
+and the exit codes described here are in place. The monitoring pipeline,
+Telegram delivery, and deployment runbook are delivered by the remaining
+scheduled work items.

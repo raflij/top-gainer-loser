@@ -9,11 +9,13 @@ report per fully successful hourly UTC round.
 No Binance account API key, no trading, and no market data storage are used.
 """
 
+import contextlib
 import json
 import logging
 import logging.handlers
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
 # Fixed program values. These are code constants, not settings.
@@ -814,6 +816,152 @@ def configure_logging(
 
 
 # ---------------------------------------------------------------------------
+# Single-instance lock
+# ---------------------------------------------------------------------------
+
+# The number of bytes that are locked on Windows. The first byte of the lock
+# file carries the lock; the owner information is written beside it.
+LOCK_BYTE_COUNT = 1
+
+
+class InstanceLockError(Exception):
+    """Raised when the single-instance lock cannot be taken."""
+
+
+class InstanceLock:
+    """A cross-process lock that is held for the life of the process.
+
+    On POSIX the whole file is locked with ``fcntl.flock``. On Windows the
+    first byte of the file is locked with ``msvcrt.locking``, which locks from
+    the current file position, so the position is set before every call. The
+    lock file holds no secret. The lock is released when the file descriptor
+    is closed, so it is also released when the process ends.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._descriptor: Optional[int] = None
+
+    @property
+    def held(self) -> bool:
+        """Report whether this object currently holds the lock."""
+        return self._descriptor is not None
+
+    def acquire(self) -> None:
+        """Take the lock without waiting.
+
+        Raises InstanceLockError when another process already holds it or
+        when the lock file cannot be opened.
+        """
+        if self._descriptor is not None:
+            return
+        try:
+            descriptor = os.open(
+                str(self.path),
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+        except OSError as exc:
+            raise InstanceLockError(
+                "the lock file cannot be opened: %s (%s)"
+                % (self.path, exc.__class__.__name__)
+            )
+        try:
+            self._lock(descriptor)
+        except OSError as exc:
+            os.close(descriptor)
+            raise InstanceLockError(
+                "another instance already holds the lock: %s (%s)"
+                % (self.path, exc.__class__.__name__)
+            )
+        self._descriptor = descriptor
+        self._record_holder()
+
+    def release(self) -> None:
+        """Release the lock. Calling it more than once is harmless."""
+        descriptor = self._descriptor
+        if descriptor is None:
+            return
+        self._descriptor = None
+        try:
+            self._unlock(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    def _lock(self, descriptor: int) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, LOCK_BYTE_COUNT)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(self, descriptor: int) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, LOCK_BYTE_COUNT)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    def _record_holder(self) -> None:
+        """Write the owning process id beside the locked byte.
+
+        The information helps an operator identify the process that holds the
+        lock. It is written next to the locked byte so that the lock itself
+        is never overwritten, and a failure to write it is not fatal.
+        """
+        descriptor = self._descriptor
+        if descriptor is None:
+            return
+        try:
+            os.lseek(descriptor, LOCK_BYTE_COUNT, os.SEEK_SET)
+            os.write(descriptor, ("%d\n" % os.getpid()).encode("ascii"))
+        except OSError:
+            pass
+
+
+class ShutdownRequested(Exception):
+    """Raised when the operator asks the program to stop."""
+
+
+@contextlib.contextmanager
+def shutdown_on_signal() -> Iterator[None]:
+    """Turn SIGINT and SIGTERM into a clean shutdown request.
+
+    The previous handlers are restored when the block ends. A platform that
+    does not offer one of the signals is skipped.
+    """
+    installed: List[Tuple[int, Any]] = []
+
+    def request_shutdown(number: int, frame: Any) -> None:
+        raise ShutdownRequested("received signal %d" % number)
+
+    for name in ("SIGINT", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        try:
+            previous = signal.signal(number, request_shutdown)
+        except (OSError, ValueError):
+            continue
+        installed.append((number, previous))
+    try:
+        yield
+    finally:
+        for number, previous in installed:
+            signal.signal(number, previous)
+
+
+# ---------------------------------------------------------------------------
 # Runtime prerequisites
 # ---------------------------------------------------------------------------
 
@@ -859,8 +1007,76 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> RunOptions:
     return RunOptions(once=once)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Program entry point. Returns the process exit code."""
+# ---------------------------------------------------------------------------
+# Startup sequence and exit codes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """Everything the run phase needs, gathered by the startup sequence."""
+
+    options: RunOptions
+    settings: Settings
+    secrets: Secrets
+    state: RuntimeState
+    events: "MonitorLogger"
+
+
+# A runner performs the work of one mode. The seam keeps the startup sequence
+# testable without a Binance connection and gives the later pipeline tasks a
+# single place to plug into.
+Runner = Callable[[RunContext], int]
+
+
+def run_once(context: RunContext) -> int:
+    """Run a single monitoring round.
+
+    The market pipeline is delivered by the later scheduled work items, so the
+    one-shot mode cannot report yet. The startup sequence is already complete
+    when this is reached.
+    """
+    # ponytail: the round pipeline lands with the Binance client and the
+    # Telegram sender; replace this body with the shared run_round() call.
+    context.events.info("round pipeline unavailable", "mode=once")
+    return EXIT_CODE_RUNTIME_FAILURE
+
+
+def run_routine(context: RunContext) -> int:
+    """Run the routine hourly monitoring loop.
+
+    The hourly schedule and the round pipeline are delivered by the later
+    scheduled work items.
+    """
+    # ponytail: the routine loop lands with the scheduler; replace this body
+    # with the hourly boundary loop.
+    context.events.info("round pipeline unavailable", "mode=routine")
+    return EXIT_CODE_RUNTIME_FAILURE
+
+
+def main(argv: Optional[Sequence[str]] = None, runner: Optional[Runner] = None) -> int:
+    """Program entry point. Returns the process exit code.
+
+    The startup order is fixed: Python version guard, settings, secrets,
+    state, the 418 marker check, and the single-instance lock. No Binance
+    request is made before the 418 marker check has completed.
+
+    An operator signal during the startup or during the run ends the program
+    with exit code 0 and releases the lock.
+    """
+    lock = InstanceLock(INSTANCE_LOCK_FILE)
+    try:
+        with shutdown_on_signal():
+            return start(argv, runner, lock)
+    except (ShutdownRequested, KeyboardInterrupt):
+        print("Shutdown requested. The program stopped cleanly.", file=sys.stderr)
+        return EXIT_CODE_SUCCESS
+    finally:
+        lock.release()
+
+
+def start(argv: Optional[Sequence[str]], runner: Optional[Runner], lock: InstanceLock) -> int:
+    """Run the startup sequence and then the selected mode."""
     try:
         ensure_python_version()
     except ConfigurationError as exc:
@@ -886,13 +1102,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_CODE_INVALID_CONFIGURATION
 
     try:
-        load_default_state()
+        state = load_default_state()
     except ConfigurationError as exc:
         print("state error: %s" % exc, file=sys.stderr)
         return EXIT_CODE_INVALID_CONFIGURATION
 
-    logging_setup = configure_logging(settings, secrets)
-    logging_setup.events.info(
+    try:
+        setup = configure_logging(settings, secrets)
+    except OSError as exc:
+        print("logging error: %s" % exc, file=sys.stderr)
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    setup.events.info(
         "startup validated",
         "mode=%s excluded_assets=%d log_retention_files=%d"
         % (
@@ -902,12 +1123,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
 
-    print(
-        "Configuration validated. The monitoring pipeline is not implemented yet "
-        "(mode: %s, excluded assets: %d)."
-        % ("--once" if options.once else "routine", len(settings.excluded_assets))
+    if state.binance_418_halt:
+        setup.events.info(
+            "binance 418 halt active",
+            "mode=%s blocked_at_utc=%s blocked_until_utc=%s"
+            % (
+                "--once" if options.once else "routine",
+                format_utc_timestamp(state.blocked_at_utc),
+                format_utc_timestamp(state.blocked_until_utc),
+            ),
+        )
+        print(
+            "The Binance HTTP 418 marker is active in state.json. No market "
+            "request was made. The owner must clear the marker after review.",
+            file=sys.stderr,
+        )
+        return EXIT_CODE_BINANCE_418_HALT
+
+    try:
+        lock.acquire()
+    except InstanceLockError as exc:
+        setup.events.info("instance lock unavailable", "reason=%s" % exc)
+        print(
+            "Another instance already holds the lock; no check was run.",
+            file=sys.stderr,
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    setup.events.info(
+        "instance lock acquired",
+        "mode=%s" % ("--once" if options.once else "routine"),
     )
-    return EXIT_CODE_RUNTIME_FAILURE
+
+    context = RunContext(
+        options=options,
+        settings=settings,
+        secrets=secrets,
+        state=state,
+        events=setup.events,
+    )
+    selected = run_once if options.once else run_routine
+    if runner is not None:
+        selected = runner
+    return selected(context)
 
 
 if __name__ == "__main__":

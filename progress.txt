@@ -19,6 +19,10 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
 - The activity log is a single `logging` setup in `main.py`: `configure_logging()` builds the handlers, `MonitorLogger` (returned as `LoggingSetup.events`) owns the event vocabulary, and `SecretRedactor` masks the Telegram token and chat id. Later tasks must log through `setup.events`, never through a raw `logging.getLogger(...)` call, so the redaction filter always applies.
 - `sanitize_exception()` reduces any exception to its class plus a masked message before it is logged. Never log a `requests` exception directly; a Telegram request URL carries the bot token.
 - The `SecretRedactionFilter` renders the record message itself and clears `record.args`, so a masked value can never be reintroduced by a later format step.
+- The startup order in `main.main()` is fixed: version guard, settings, secrets, state, the 418 marker check, then the instance lock, then the run. `main.start()` holds that sequence and `main.main()` wraps it with the signal handling and the lock release, so no Binance request can precede the marker check.
+- `main.RunContext` carries the validated settings, secrets, state, and the event logger into the run phase. `main.main(argv, runner=...)` accepts a runner seam so the startup sequence is testable without a Binance connection; TASK-015 replaces the placeholder `run_once`/`run_routine` bodies with the shared pipeline.
+- The instance lock is `main.InstanceLock`. On POSIX it uses `fcntl.flock(LOCK_EX | LOCK_NB)`; on Windows it uses `msvcrt.locking(LK_NBLCK, 1)` on the first byte of the file, so the file position is reset with `os.lseek` before every call.
+- The lock file stores only the owner process number, written beside the locked byte so the locked byte itself is never overwritten.
 
 ## 2026-12-01 - TASK-001
 - Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
@@ -63,4 +67,23 @@ Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high,
   - Gotchas encountered: a manual `handler.doRollover()` in a test uses the current date for the new archive name, so the tests create their archives with dates that are not today.
   - Useful context: `main._ACTIVE_REDACTOR` is the module-level fallback used by `sanitize_exception()` when a caller passes no redactor. Every later task that logs an exception should pass `setup.redactor` explicitly.
   - Useful context: the console handler writes to stderr, so the log output never mixes into the standard output of the program.
+---
+
+## 2026-12-01 - TASK-004
+- Implemented the entry point and the single-instance lock: `main.InstanceLock` (cross-process, non-blocking), `main.InstanceLockError`, `main.ShutdownRequested`, `main.shutdown_on_signal()`, `main.RunContext`, the `Runner` seam, `main.run_once()`, `main.run_routine()`, `main.start()`, and the rewritten `main.main()`. The lock file records only the owner process number.
+- The startup sequence is now fixed and enforced in code: version guard, settings, secrets, state, the 418 marker check, the instance lock, then the run. An active `binance_418_halt` marker exits with code 78 before any request, leaves the marker untouched, and creates no lock file, which proves the marker check runs before the lock.
+- A lock held by another process makes the new process run no check, log the reason, and exit with code 1. The lock is shared by the one-shot and the routine mode and is released when the process ends, including on an operator signal.
+- SIGINT, SIGTERM, and KeyboardInterrupt end the program with exit code 0 and release the lock. The previous signal handlers are restored afterwards.
+- The round pipeline itself is not part of this task; `run_once` and `run_routine` carry a `ponytail:` marker naming the work item that replaces them.
+- Files changed: `main.py`, `tests/test_main.py`, `README.md`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.start()` holds the startup sequence and returns the exit code, while `main.main()` wraps it with the signal handling and the lock release in a `finally` block. Add new startup steps to `start()` between the state load and the lock acquisition, never inside the run phase.
+  - Patterns discovered: `main.main(argv, runner=...)` accepts a runner seam. The tests pass a stub runner, so the startup behaviour is verified without a Binance connection. TASK-015 replaces the placeholder `run_once`/`run_routine` bodies and keeps the seam.
+  - Patterns discovered: `tests/test_main.py` proves "no request was made" with `RecordedHttpCalls`, which patches `requests.get`, `requests.request`, and `requests.Session.request` and counts every outbound address. Use it instead of a fake client, so the proof holds for any client implementation.
+  - Gotchas encountered: `msvcrt.locking` locks from the current file position, so `os.lseek(descriptor, 0, os.SEEK_SET)` is required before every `LK_NBLCK` and `LK_UNLCK` call. The lock is refused with `PermissionError`, not `BlockingIOError`.
+  - Gotchas encountered: on Windows the locked byte cannot be read while the lock is held, so a test that inspects the lock file must release the lock first.
+  - Gotchas encountered: `signal.raise_signal()` delivers to a Python handler on Windows as well, so a test can trigger a clean shutdown in-process without a console control event.
+  - Gotchas encountered: this environment is headless, so `GenerateConsoleCtrlEvent` and `CTRL_BREAK_EVENT` cannot reach a child process. Console control signals are untestable here; `SIGTERM` delivery was verified end to end in a real subprocess instead.
+  - Useful context: the lock is taken before the runner is called, so the "no check is run when the lock is held" rule covers both modes.
+  - Useful context: the routine and one-shot modes both end with a placeholder that returns exit code 1. TASK-015 owns the real exit codes for those modes.
 ---

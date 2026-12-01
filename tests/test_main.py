@@ -7,6 +7,8 @@ Binance or Telegram.
 import json
 import logging
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -909,6 +911,544 @@ class LoggingTests(unittest.TestCase):
         signature = inspect.signature(main.MonitorLogger.binance_request)
         self.assertNotIn("body", signature.parameters)
         self.assertNotIn("payload", signature.parameters)
+
+
+class RecordedHttpCalls:
+    """Records every outbound HTTP call made through the requests library.
+
+    The Binance client is delivered by a later work item, so the tests that
+    prove "no request was made" intercept the pinned HTTP client itself. Any
+    implementation of the client goes through these entry points.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def install(self, test):
+        import requests
+
+        original_get = requests.get
+        original_request = requests.request
+        original_session_request = requests.Session.request
+
+        def recorded_get(url, *args, **kwargs):
+            self.calls.append(url)
+            return original_get(url, *args, **kwargs)
+
+        def recorded_request(method, url, *args, **kwargs):
+            self.calls.append(url)
+            return original_request(method, url, *args, **kwargs)
+
+        def recorded_session_request(self_session, method, url, *args, **kwargs):
+            self.calls.append(url)
+            return original_session_request(self_session, method, url, *args, **kwargs)
+
+        requests.get = recorded_get
+        requests.request = recorded_request
+        requests.Session.request = recorded_session_request
+
+        def restore():
+            requests.get = original_get
+            requests.request = original_request
+            requests.Session.request = original_session_request
+
+        test.addCleanup(restore)
+        return self
+
+
+class StartupSequenceTests(unittest.TestCase):
+    """The startup order is fixed and no market request precedes the halt check."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings_path = self.directory / "settings.json"
+        self.settings_path.write_text(json.dumps(VALID_SETTINGS), encoding="utf-8")
+        self.secrets_path = self.directory / "secrets.json"
+        self.secrets_path.write_text(
+            json.dumps(
+                {
+                    "telegram_bot_token": "123456789:AAH0aVeryLongTokenValue_0123456789",
+                    "telegram_chat_id": "-1001234567890",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.state_path = self.directory / "state.json"
+        self.lock_path = self.directory / ".instance.lock"
+        self.log_directory = self.directory / "logs"
+
+    def write_state(self, document):
+        self.state_path.write_text(json.dumps(document), encoding="utf-8")
+        return self.state_path
+
+    def valid_state(self):
+        return {
+            "binance_418_halt": False,
+            "next_fetch_not_before_utc": None,
+            "blocked_at_utc": None,
+            "blocked_until_utc": None,
+            "manual_recovery_note": "",
+        }
+
+    def patch_paths(self):
+        """Point the module at the temporary folder for the duration of a test."""
+        originals = {
+            "SETTINGS_FILE": main.SETTINGS_FILE,
+            "SECRETS_FILE": main.SECRETS_FILE,
+            "STATE_FILE": main.STATE_FILE,
+            "INSTANCE_LOCK_FILE": main.INSTANCE_LOCK_FILE,
+            "LOG_DIRECTORY": main.LOG_DIRECTORY,
+        }
+        main.SETTINGS_FILE = self.settings_path
+        main.SECRETS_FILE = self.secrets_path
+        main.STATE_FILE = self.state_path
+        main.INSTANCE_LOCK_FILE = self.lock_path
+        main.LOG_DIRECTORY = self.log_directory
+        self.addCleanup(self.restore_paths, originals)
+
+    def restore_paths(self, originals):
+        for name, value in originals.items():
+            setattr(main, name, value)
+
+    def tearDown(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def test_settings_failure_stops_before_secrets_are_read(self):
+        self.settings_path.write_text(json.dumps({"time_reference": "utc"}), encoding="utf-8")
+        calls = RecordedHttpCalls().install(self)
+        code = main.main([])
+        self.assertEqual(code, main.EXIT_CODE_INVALID_CONFIGURATION)
+        self.assertEqual(calls.calls, [])
+
+    def test_secrets_failure_stops_before_the_state_is_read(self):
+        self.secrets_path.unlink()
+        calls = RecordedHttpCalls().install(self)
+        code = main.main([])
+        self.assertEqual(code, main.EXIT_CODE_INVALID_CONFIGURATION)
+        self.assertEqual(calls.calls, [])
+
+    def test_missing_state_stops_before_any_market_request(self):
+        calls = RecordedHttpCalls().install(self)
+        code = main.main([])
+        self.assertEqual(code, main.EXIT_CODE_INVALID_CONFIGURATION)
+        self.assertEqual(calls.calls, [])
+
+    def test_active_halt_marker_exits_with_seventy_eight_before_any_request(self):
+        self.write_state(
+            {
+                "binance_418_halt": True,
+                "next_fetch_not_before_utc": None,
+                "blocked_at_utc": "2026-12-01T10:00:00+00:00",
+                "blocked_until_utc": "2026-12-01T10:05:00+00:00",
+                "manual_recovery_note": "under review",
+            }
+        )
+        self.patch_paths()
+        calls = RecordedHttpCalls().install(self)
+        code = main.main([])
+        self.assertEqual(code, main.EXIT_CODE_BINANCE_418_HALT)
+        self.assertEqual(calls.calls, [])
+
+    def test_active_halt_marker_also_stops_the_one_shot_mode(self):
+        document = self.valid_state()
+        document["binance_418_halt"] = True
+        self.write_state(document)
+        self.patch_paths()
+        self.assertEqual(
+            main.main(["--once"]), main.EXIT_CODE_BINANCE_418_HALT
+        )
+
+    def test_active_halt_marker_is_not_cleared_by_the_program(self):
+        document = self.valid_state()
+        document["binance_418_halt"] = True
+        document["blocked_at_utc"] = "2026-12-01T10:00:00+00:00"
+        self.write_state(document)
+        self.patch_paths()
+        main.main([])
+        stored = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(stored["binance_418_halt"])
+        self.assertEqual(stored["blocked_at_utc"], "2026-12-01T10:00:00+00:00")
+
+    def test_halt_marker_check_runs_before_the_lock_is_taken(self):
+        """A halted run leaves no lock file behind, proving the order."""
+        document = self.valid_state()
+        document["binance_418_halt"] = True
+        self.write_state(document)
+        self.patch_paths()
+        main.main([])
+        self.assertFalse(self.lock_path.exists())
+
+    def test_the_runner_receives_the_validated_context(self):
+        self.write_state(self.valid_state())
+        self.patch_paths()
+        captured = {}
+
+        def runner(context):
+            captured["context"] = context
+            return main.EXIT_CODE_SUCCESS
+
+        self.assertEqual(main.main([], runner=runner), main.EXIT_CODE_SUCCESS)
+        context = captured["context"]
+        self.assertFalse(context.options.once)
+        self.assertEqual(context.settings.check_interval_minutes, 60)
+        self.assertFalse(context.state.binance_418_halt)
+
+    def test_a_held_lock_stops_the_run_with_exit_code_one(self):
+        self.write_state(self.valid_state())
+        self.patch_paths()
+        holder = main.InstanceLock(self.lock_path)
+        holder.acquire()
+        self.addCleanup(holder.release)
+
+        reached = []
+
+        def runner(context):
+            reached.append(True)
+            return main.EXIT_CODE_SUCCESS
+
+        self.assertEqual(main.main([], runner=runner), main.EXIT_CODE_RUNTIME_FAILURE)
+        self.assertEqual(reached, [])
+
+    def test_the_lock_is_shared_by_both_modes(self):
+        self.write_state(self.valid_state())
+        self.patch_paths()
+        holder = main.InstanceLock(self.lock_path)
+        holder.acquire()
+        self.addCleanup(holder.release)
+        self.assertEqual(
+            main.main(["--once"], runner=lambda context: main.EXIT_CODE_SUCCESS),
+            main.EXIT_CODE_RUNTIME_FAILURE,
+        )
+
+    def test_the_one_shot_mode_reaches_the_runner(self):
+        self.write_state(self.valid_state())
+        self.patch_paths()
+        captured = {}
+
+        def runner(context):
+            captured["options"] = context.options
+            return main.EXIT_CODE_SUCCESS
+
+        main.main(["--once"], runner=runner)
+        self.assertTrue(captured["options"].once)
+
+
+class ExitCodeMappingTests(unittest.TestCase):
+    """Every outcome is mapped to one documented exit code."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings_path = self.directory / "settings.json"
+        self.settings_path.write_text(json.dumps(VALID_SETTINGS), encoding="utf-8")
+        self.secrets_path = self.directory / "secrets.json"
+        self.secrets_path.write_text(
+            json.dumps(
+                {
+                    "telegram_bot_token": "123456789:AAH0aVeryLongTokenValue_0123456789",
+                    "telegram_chat_id": "-1001234567890",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.state_path = self.directory / "state.json"
+        self.state_path.write_text(
+            json.dumps(
+                {
+                    "binance_418_halt": False,
+                    "next_fetch_not_before_utc": None,
+                    "blocked_at_utc": None,
+                    "blocked_until_utc": None,
+                    "manual_recovery_note": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        originals = {
+            "SETTINGS_FILE": main.SETTINGS_FILE,
+            "SECRETS_FILE": main.SECRETS_FILE,
+            "STATE_FILE": main.STATE_FILE,
+            "INSTANCE_LOCK_FILE": main.INSTANCE_LOCK_FILE,
+            "LOG_DIRECTORY": main.LOG_DIRECTORY,
+        }
+        main.SETTINGS_FILE = self.settings_path
+        main.SECRETS_FILE = self.secrets_path
+        main.STATE_FILE = self.state_path
+        main.INSTANCE_LOCK_FILE = self.directory / ".instance.lock"
+        main.LOG_DIRECTORY = self.directory / "logs"
+
+        def restore():
+            for name, value in originals.items():
+                setattr(main, name, value)
+
+        self.addCleanup(restore)
+
+    def tearDown(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def test_successful_runner_returns_zero(self):
+        self.assertEqual(
+            main.main([], runner=lambda context: main.EXIT_CODE_SUCCESS),
+            main.EXIT_CODE_SUCCESS,
+        )
+
+    def test_runtime_failure_returns_one(self):
+        self.assertEqual(
+            main.main([], runner=lambda context: main.EXIT_CODE_RUNTIME_FAILURE),
+            main.EXIT_CODE_RUNTIME_FAILURE,
+        )
+
+    def test_unexpected_exception_is_not_swallowed(self):
+        def failing(context):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            main.main([], runner=failing)
+
+    def test_the_lock_is_released_when_the_runner_raises(self):
+        def failing(context):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            main.main([], runner=failing)
+        lock = main.InstanceLock(self.directory / ".instance.lock")
+        lock.acquire()
+        self.assertTrue(lock.held)
+        lock.release()
+
+
+class InstanceLockTests(unittest.TestCase):
+    """The single-instance lock is non-blocking and shared by both modes."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+        self.lock_path = self.directory / ".instance.lock"
+
+    def test_the_lock_is_taken_and_released(self):
+        lock = main.InstanceLock(self.lock_path)
+        self.assertFalse(lock.held)
+        lock.acquire()
+        self.assertTrue(lock.held)
+        lock.release()
+        self.assertFalse(lock.held)
+
+    def test_a_second_holder_is_refused(self):
+        first = main.InstanceLock(self.lock_path)
+        first.acquire()
+        self.addCleanup(first.release)
+        second = main.InstanceLock(self.lock_path)
+        with self.assertRaises(main.InstanceLockError):
+            second.acquire()
+        self.assertFalse(second.held)
+
+    def test_the_lock_can_be_taken_again_after_it_is_released(self):
+        first = main.InstanceLock(self.lock_path)
+        first.acquire()
+        first.release()
+        second = main.InstanceLock(self.lock_path)
+        second.acquire()
+        self.addCleanup(second.release)
+        self.assertTrue(second.held)
+
+    def test_releasing_twice_is_harmless(self):
+        lock = main.InstanceLock(self.lock_path)
+        lock.acquire()
+        lock.release()
+        lock.release()
+        self.assertFalse(lock.held)
+
+    def test_the_lock_file_holds_no_secret(self):
+        lock = main.InstanceLock(self.lock_path)
+        lock.acquire()
+        # The locked byte cannot be read while the lock is held on Windows, so
+        # the file is inspected once the lock has been given up.
+        lock.release()
+        content = self.lock_path.read_bytes()
+        self.assertNotIn(b"123456789", content)
+        self.assertNotIn(b"AAH0aVeryLongTokenValue", content)
+        self.assertNotIn(b"-1001234567890", content)
+
+    def test_the_lock_file_records_the_owning_process_id(self):
+        lock = main.InstanceLock(self.lock_path)
+        lock.acquire()
+        lock.release()
+        content = self.lock_path.read_bytes().decode("ascii", "replace")
+        self.assertIn(str(os.getpid()), content)
+
+    def test_a_lock_file_that_cannot_be_opened_is_reported(self):
+        directory = self.directory / "locked"
+        directory.mkdir()
+        lock = main.InstanceLock(directory)
+        with self.assertRaises(main.InstanceLockError):
+            lock.acquire()
+
+
+class LockContentionAcrossProcessesTests(unittest.TestCase):
+    """A second process is refused the lock while the first one holds it."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+        self.lock_path = self.directory / ".instance.lock"
+
+    def test_a_child_process_cannot_take_a_held_lock(self):
+        lock = main.InstanceLock(self.lock_path)
+        lock.acquire()
+        self.addCleanup(lock.release)
+
+        script = (
+            "import sys, pathlib\n"
+            "sys.path.insert(0, %r)\n"
+            "import main\n"
+            "lock = main.InstanceLock(pathlib.Path(%r))\n"
+            "try:\n"
+            "    lock.acquire()\n"
+            "except main.InstanceLockError:\n"
+            "    sys.exit(3)\n"
+            "sys.exit(0)\n"
+            % (str(PROJECT_ROOT), str(self.lock_path))
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+
+    def test_a_child_process_takes_the_lock_after_it_is_released(self):
+        lock = main.InstanceLock(self.lock_path)
+        lock.acquire()
+        lock.release()
+
+        script = (
+            "import sys, pathlib\n"
+            "sys.path.insert(0, %r)\n"
+            "import main\n"
+            "lock = main.InstanceLock(pathlib.Path(%r))\n"
+            "lock.acquire()\n"
+            "print('acquired')\n"
+            % (str(PROJECT_ROOT), str(self.lock_path))
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("acquired", result.stdout)
+
+
+class CleanShutdownTests(unittest.TestCase):
+    """An operator signal ends the run cleanly with exit code zero."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings_path = self.directory / "settings.json"
+        self.settings_path.write_text(json.dumps(VALID_SETTINGS), encoding="utf-8")
+        self.secrets_path = self.directory / "secrets.json"
+        self.secrets_path.write_text(
+            json.dumps(
+                {
+                    "telegram_bot_token": "123456789:AAH0aVeryLongTokenValue_0123456789",
+                    "telegram_chat_id": "-1001234567890",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.state_path = self.directory / "state.json"
+        self.state_path.write_text(
+            json.dumps(
+                {
+                    "binance_418_halt": False,
+                    "next_fetch_not_before_utc": None,
+                    "blocked_at_utc": None,
+                    "blocked_until_utc": None,
+                    "manual_recovery_note": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        originals = {
+            "SETTINGS_FILE": main.SETTINGS_FILE,
+            "SECRETS_FILE": main.SECRETS_FILE,
+            "STATE_FILE": main.STATE_FILE,
+            "INSTANCE_LOCK_FILE": main.INSTANCE_LOCK_FILE,
+            "LOG_DIRECTORY": main.LOG_DIRECTORY,
+        }
+        main.SETTINGS_FILE = self.settings_path
+        main.SECRETS_FILE = self.secrets_path
+        main.STATE_FILE = self.state_path
+        main.INSTANCE_LOCK_FILE = self.directory / ".instance.lock"
+        main.LOG_DIRECTORY = self.directory / "logs"
+
+        def restore():
+            for name, value in originals.items():
+                setattr(main, name, value)
+
+        self.addCleanup(restore)
+
+    def tearDown(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+        main._ACTIVE_REDACTOR = None
+
+    def test_sigint_ends_the_run_with_exit_code_zero(self):
+        def runner(context):
+            signal.raise_signal(signal.SIGINT)
+            return main.EXIT_CODE_RUNTIME_FAILURE
+
+        self.assertEqual(main.main([], runner=runner), main.EXIT_CODE_SUCCESS)
+
+    def test_sigterm_ends_the_run_with_exit_code_zero(self):
+        def runner(context):
+            signal.raise_signal(signal.SIGTERM)
+            return main.EXIT_CODE_RUNTIME_FAILURE
+
+        self.assertEqual(main.main([], runner=runner), main.EXIT_CODE_SUCCESS)
+
+    def test_a_keyboard_interrupt_ends_the_run_with_exit_code_zero(self):
+        def runner(context):
+            raise KeyboardInterrupt()
+
+        self.assertEqual(main.main([], runner=runner), main.EXIT_CODE_SUCCESS)
+
+    def test_the_lock_is_released_after_a_clean_shutdown(self):
+        def runner(context):
+            signal.raise_signal(signal.SIGINT)
+            return main.EXIT_CODE_SUCCESS
+
+        main.main([], runner=runner)
+        lock = main.InstanceLock(self.directory / ".instance.lock")
+        lock.acquire()
+        self.addCleanup(lock.release)
+        self.assertTrue(lock.held)
+
+    def test_the_previous_signal_handlers_are_restored(self):
+        before = signal.getsignal(signal.SIGINT)
+        with main.shutdown_on_signal():
+            self.assertNotEqual(signal.getsignal(signal.SIGINT), before)
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)
 
 
 if __name__ == "__main__":

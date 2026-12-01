@@ -72,7 +72,7 @@
         "Unit tests cover argument handling, startup ordering with a mocked Binance client proving zero calls on exit 78, exit-code mapping, lock contention between two lock holders, lock release on exit, and clean shutdown; tests pass."
       ],
       "priority": 4,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-012 (lock), US-014 (exit codes, startup halt check), FR-32 and FR-34."
     },
     {
