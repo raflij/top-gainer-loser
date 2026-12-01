@@ -195,6 +195,28 @@ raises `main.ContractListError` for every unusable answer.
 - The message text is never written to the log. `MonitorLogger.report_built()`
   records only the length and the reference time.
 
+## Telegram delivery and retry
+
+- The single send of a report goes through `main._send_once()`, which posts only
+  `chat_id` and `text` and returns the outcome and a `retry_after`.
+  `main.send_telegram_report()` is the thin wrapper that returns just the
+  outcome. The retry loop around it is `main.deliver_telegram_report()`.
+- A retry is made only after `DELIVERY_NOT_SENT` (proven untransmitted) or
+  `DELIVERY_REJECTED_RETRYABLE`. `DELIVERY_REJECTED_PERMANENT`,
+  `DELIVERY_UNCONFIRMED`, and `DELIVERY_DELIVERED` are never retried.
+- The wait before a retry is the configured `retry_delays_seconds` for that
+  attempt, or the Telegram `retry_after` when one was given. A `retry_after` is
+  never shortened to a configured delay. The total number of attempts never
+  exceeds `max_retries + 1`.
+- The waits are measured with the injectable monotonic counter, never the wall
+  clock. If a required wait would end after the next UTC hour boundary of the
+  Binance estimate, no wait and no retry happen; the delivery is recorded as
+  failed with the reason `retry_window_exceeded` (outcome `main.DELIVERY_FAILED`)
+  so a stale report is never sent into the next hour.
+- `main.RunContext` carries an optional `telegram_session` (default `None`).
+  `run_round()` passes it to the delivery, so a test that reaches a report
+  injects a stand-in session and never contacts the real Telegram.
+
 ## Startup order
 
 `main.start()` holds the fixed sequence: version guard, settings, secrets,

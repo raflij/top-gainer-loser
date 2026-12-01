@@ -251,7 +251,7 @@
         "Unit tests cover confirmed connect timeout then success, 429 with retry_after larger and smaller than the configured delay, 429 without retry_after, wrong token and wrong chat_id with zero retries, exhausted retries, UNCONFIRMED with zero retries, max_retries=0, and the retry_window_exceeded case; tests pass."
       ],
       "priority": 14,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-009; supports FR-23, FR-24, FR-44."
     },
     {

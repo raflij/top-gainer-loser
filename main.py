@@ -2226,6 +2226,10 @@ DELIVERY_REJECTED_PERMANENT = "REJECTED_PERMANENT"
 DELIVERY_NOT_SENT = "NOT_SENT"
 DELIVERY_UNCONFIRMED = "UNCONFIRMED"
 
+# The outcome recorded when a retry would no longer fit inside the hour the
+# report belongs to. No stale report is ever sent into the next hour.
+DELIVERY_FAILED = "FAILED"
+
 
 def _telegram_retry_after(payload: Any) -> Optional[int]:
     """Return the seconds in a valid Telegram ``retry_after``.
@@ -2309,20 +2313,21 @@ def classify_telegram_answer(response: Any) -> Tuple[str, Optional[int]]:
     return DELIVERY_UNCONFIRMED, "answer_invalid"
 
 
-def send_telegram_report(
+def _send_once(
     text: str,
     settings: Settings,
     secrets: Secrets,
     events: "MonitorLogger",
     session: Any = None,
-) -> str:
-    """Send one report to Telegram and return the outcome of the attempt.
+) -> Tuple[str, Optional[int]]:
+    """Send one report to Telegram and return its outcome and retry_after.
 
     The send uses only the chat id and the message text, and it bounds the
-    wait with the configured request timeout. Every outcome is recorded by
-    the events logger with a sanitized reason; the attempt is never recorded
-    as delivered by starting it. The returned string is one of the
-    ``DELIVERY_*`` constants of this module.
+    wait with the configured request timeout. The attempt is never recorded
+    as delivered by starting it. The returned outcome is one of the
+    ``DELIVERY_*`` constants of this module. The ``retry_after`` is carried
+    only for a temporary rejection whose valid wait was read; it is None for
+    every other outcome, so the caller never invents a delay of its own.
 
     The request address carries the bot token, so the address itself is
     never written to the log; only the stable outcome words and the masked
@@ -2342,30 +2347,129 @@ def send_telegram_report(
         # was sent.
         events.error("telegram send", exc)
         events.send_outcome(DELIVERY_NOT_SENT, "reason=connect_timeout")
-        return DELIVERY_NOT_SENT
+        return DELIVERY_NOT_SENT, None
     except requests.exceptions.Timeout as exc:
         # A read timeout means the message may already have reached Telegram,
         # so the attempt is not proven untransmitted.
         events.error("telegram send", exc)
         events.send_outcome(DELIVERY_UNCONFIRMED, "reason=read_timeout")
-        return DELIVERY_UNCONFIRMED
+        return DELIVERY_UNCONFIRMED, None
     except requests.exceptions.ConnectionError as exc:
         # A reset or a generic connection failure cannot be proven not to have
         # transmitted the message, so it is recorded as unconfirmed.
         events.error("telegram send", exc)
         events.send_outcome(DELIVERY_UNCONFIRMED, "reason=connection_error")
-        return DELIVERY_UNCONFIRMED
+        return DELIVERY_UNCONFIRMED, None
     except requests.exceptions.RequestException as exc:
         events.error("telegram send", exc)
         events.send_outcome(DELIVERY_UNCONFIRMED, "reason=request_failed")
-        return DELIVERY_UNCONFIRMED
+        return DELIVERY_UNCONFIRMED, None
 
-    outcome, reason = classify_telegram_answer(response)
-    detail = "reason=%s" % reason
-    if outcome == DELIVERY_REJECTED_RETRYABLE and reason is not None:
-        detail += " retry_after=%d" % reason
+    outcome, retry_after = classify_telegram_answer(response)
+    detail = "reason=%s" % retry_after
+    if outcome == DELIVERY_REJECTED_RETRYABLE and retry_after is not None:
+        detail += " retry_after=%d" % retry_after
     events.send_outcome(outcome, detail)
-    return outcome
+    return outcome, retry_after
+
+
+def send_telegram_report(
+    text: str,
+    settings: Settings,
+    secrets: Secrets,
+    events: "MonitorLogger",
+    session: Any = None,
+) -> str:
+    """Send one report to Telegram and return the outcome of the attempt.
+
+    The retry loop is owned by :func:`deliver_telegram_report`, which reuses
+    this single attempt. The returned string is one of the ``DELIVERY_*``
+    constants of this module.
+    """
+    return _send_once(text, settings, secrets, events, session)[0]
+
+
+def deliver_telegram_report(
+    text: str,
+    settings: Settings,
+    secrets: Secrets,
+    events: "MonitorLogger",
+    estimate_ms: int,
+    session: Any = None,
+    monotonic: Optional[Callable[[], float]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+) -> str:
+    """Send a report and retry it only when it is safe to do so.
+
+    A retry is made only after a ``NOT_SENT`` answer (proven untransmitted) or
+    a ``REJECTED_RETRYABLE`` answer (a confirmed temporary rejection with an
+    optional ``retry_after``). A ``REJECTED_PERMANENT`` answer, an
+    ``UNCONFIRMED`` answer, and a delivered answer are never retried.
+
+    The wait before a retry is the configured delay for that attempt, or the
+    Telegram ``retry_after`` when one is given. A ``retry_after`` is never
+    shortened to a configured delay. The waits are measured with the
+    monotonic counter, so the wall clock of the computer is never read.
+
+    A report belongs to the hour it was read. When the next wait would end
+    after the next UTC hour boundary of the estimate, no wait and no retry
+    happen; the delivery is recorded as failed with the reason
+    ``retry_window_exceeded`` so a stale report is never sent into the next
+    hour.
+
+    The total number of attempts never exceeds ``max_retries + 1``. The
+    returned string is one of the ``DELIVERY_*`` constants of this module.
+    """
+    delays = settings.retry_delays_seconds
+    maximum_retries = min(settings.max_retries, len(delays))
+    counter = monotonic if monotonic is not None else time.monotonic
+    wait = sleep if sleep is not None else time.sleep
+    next_boundary_ms = next_hour_boundary(estimate_ms)
+
+    attempts = 0
+    while True:
+        attempt = attempts + 1
+        started = counter()
+        outcome, retry_after = _send_once(
+            text, settings, secrets, events, session
+        )
+        if outcome == DELIVERY_DELIVERED:
+            return DELIVERY_DELIVERED
+        if outcome not in (DELIVERY_NOT_SENT, DELIVERY_REJECTED_RETRYABLE):
+            # A permanent rejection and an unconfirmed outcome are never
+            # retried, so the report of this hour is not resent.
+            events.cancellation(
+                "delivery_failed", "reason=%s attempts=%d" % (outcome, attempt)
+            )
+            return outcome
+        if attempts >= maximum_retries:
+            events.cancellation(
+                "delivery_failed",
+                "reason=retries_exhausted attempts=%d" % attempt,
+            )
+            return DELIVERY_FAILED
+
+        retry = attempts + 1
+        # A temporary rejection that carries a valid retry_after waits it,
+        # never shortened to a configured delay; every other retryable answer
+        # waits the configured delay for that attempt.
+        delay_seconds = retry_after if retry_after is not None else delays[retry - 1]
+        # The estimate of the Binance time moves forward with the monotonic
+        # counter, so the moment a retry wait would end is the estimate taken
+        # when this attempt started plus the wait itself.
+        finish_ms = (
+            estimate_ms + int((counter() - started) * 1000) + delay_seconds * 1000
+        )
+        if finish_ms > next_boundary_ms:
+            events.cancellation(
+                "delivery_failed",
+                "reason=retry_window_exceeded attempt=%d wait_seconds=%d"
+                % (retry, delay_seconds),
+            )
+            return DELIVERY_FAILED
+
+        wait(delay_seconds)
+        attempts = retry
 
 
 class InstanceLockError(Exception):
@@ -2566,6 +2670,10 @@ class RunContext:
     events: "MonitorLogger"
     store: RuntimeStateStore
     binance: BinanceClient
+    # The Telegram POST session of the run. It defaults to None, which makes the
+    # delivery use the standard library client; tests inject a stand-in so a
+    # round that reaches the report never contacts the real network.
+    telegram_session: Any = None
 
     @property
     def state(self) -> RuntimeState:
@@ -2676,15 +2784,24 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         len(report), format_report_timestamp(reference_time)
     )
 
-    # ponytail: the delivery and the exit-code mapping of each outcome land
-    # with the pipeline task; the round stops here so the routine mode still
-    # returns to the next hour boundary.
-    context.events.info(
-        "round pipeline unavailable",
-        "mode=%s market_rows=%d candidates=%d"
-        % ("once" if context.options.once else "routine", len(snapshots), len(candidates)),
+    # The delivery of the round waits out any active restriction and retries
+    # only when it is safe to do so, so a stale report is never sent into the
+    # next hour. The estimate of the Binance time is taken at the moment the
+    # market summary answer arrived, so the retry window is measured against
+    # the official time, never the wall clock of the computer.
+    outcome = deliver_telegram_report(
+        report,
+        context.settings,
+        context.secrets,
+        context.events,
+        estimate_ms,
+        session=context.telegram_session,
+        monotonic=context.binance.monotonic,
+        sleep=context.binance.sleep,
     )
-    return EXIT_CODE_RUNTIME_FAILURE
+    if outcome != DELIVERY_DELIVERED:
+        return EXIT_CODE_RUNTIME_FAILURE
+    return EXIT_CODE_SUCCESS
 
 
 def run_once(context: RunContext) -> int:

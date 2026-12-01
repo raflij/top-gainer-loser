@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import dataclasses
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -4265,6 +4266,7 @@ class RankingInTheRoundTests(unittest.TestCase):
             events=self.setup.events,
             store=self.store,
             binance=client,
+            telegram_session=delivered_telegram_session(),
         )
         code = main.run_round(context, main.BinanceTime(1796119200000, 1000.0))
         return code, session
@@ -4647,6 +4649,7 @@ class ReportInTheRoundTests(unittest.TestCase):
             events=self.setup.events,
             store=self.store,
             binance=client,
+            telegram_session=delivered_telegram_session(),
         )
         code = main.run_round(context, main.BinanceTime(1796119200000, 1000.0))
         return code, session
@@ -4717,6 +4720,14 @@ class TelegramPostSession:
         if isinstance(answer, BaseException):
             raise answer
         return answer
+
+
+def delivered_telegram_session():
+    """A Telegram stand-in that confirms delivery, so a round never reaches
+    the real network."""
+    session = TelegramPostSession()
+    session.add(FakeResponse(200, {"ok": True, "result": {"message_id": 1}}))
+    return session
 
 
 class TelegramDeliveryTests(unittest.TestCase):
@@ -4888,6 +4899,230 @@ class TelegramDeliveryTests(unittest.TestCase):
         session = TelegramPostSession()
         session.add(FakeResponse(429, {"ok": False, "parameters": {"retry_after": 30}}))
         self.send(session)
+        content = self.log_content()
+        self.assertNotIn(self.BOT_TOKEN, content)
+        self.assertNotIn(self.CHAT_ID, content)
+        self.assertNotIn("api.telegram.org", content)
+
+
+class TelegramRetryTests(unittest.TestCase):
+    """The delivery is retried only when it is safe, and never across the hour."""
+
+    BOT_TOKEN = "123456789:AAH0aVeryLongTokenValue_0123456789"
+    CHAT_ID = "-1001234567890"
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token=self.BOT_TOKEN, telegram_chat_id=self.CHAT_ID
+        )
+        self.log_directory = self.directory / "logs"
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.log_directory, console=False
+        )
+        self.addCleanup(self.remove_handlers)
+
+        # A fixed monotonic counter and a recorded list of sleeps, so a test
+        # can prove exactly how long the loop waited without a real wait.
+        self.monotonic = 1000.0
+        self.slept: list = []
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+
+    def clock(self):
+        return lambda: self.monotonic, self.slept, (lambda seconds: self.slept.append(seconds))
+
+    def deliver(self, session, estimate_ms, delays=None, max_retries=None):
+        """Run the retry loop against a prepared Telegram session.
+
+        ``estimate_ms`` is the estimate of the Binance time of the round, in
+        milliseconds. When it lies a little before the next hour boundary, the
+        ordinary waits still fit; when it lies just before the boundary, a long
+        wait would end in the next hour.
+        """
+        settings = self.settings
+        if delays is not None or max_retries is not None:
+            settings = dataclasses.replace(
+                self.settings,
+                retry_delays_seconds=tuple(delays) if delays is not None else self.settings.retry_delays_seconds,
+                max_retries=max_retries if max_retries is not None else self.settings.max_retries,
+            )
+        monotonic_now, slept, sleep = self.clock()
+        return main.deliver_telegram_report(
+            "test report",
+            settings,
+            self.secrets,
+            self.setup.events,
+            estimate_ms,
+            session=session,
+            monotonic=monotonic_now,
+            sleep=sleep,
+        ), slept
+
+    def log_content(self):
+        path = self.log_directory / main.LOG_FILE_NAME
+        if not path.exists():
+            return ""
+        return path.read_text(encoding="utf-8")
+
+    # The estimate is just inside the hour, so the ordinary waits still fit.
+    ESTIMATE_INSIDE_HOUR = 1796119200000 + 3500 * 1000  # 58:20 into the hour
+
+    def test_a_connect_timeout_is_retried_then_delivered(self):
+        import requests
+
+        session = TelegramPostSession()
+        session.add(requests.exceptions.ConnectTimeout())
+        session.add(FakeResponse(200, {"ok": True, "result": {"message_id": 1}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_DELIVERED)
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(slept, [5])
+
+    def test_a_429_with_a_larger_retry_after_is_not_shortened(self):
+        session = TelegramPostSession()
+        session.add(
+            FakeResponse(429, {"ok": False, "parameters": {"retry_after": 30}})
+        )
+        session.add(FakeResponse(200, {"ok": True, "result": {"message_id": 1}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_DELIVERED)
+        self.assertEqual(slept, [30])
+
+    def test_a_429_with_a_smaller_retry_after_uses_the_retry_after(self):
+        session = TelegramPostSession()
+        session.add(
+            FakeResponse(429, {"ok": False, "parameters": {"retry_after": 3}})
+        )
+        session.add(FakeResponse(200, {"ok": True, "result": {"message_id": 1}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_DELIVERED)
+        self.assertEqual(slept, [3])
+
+    def test_a_429_without_retry_after_uses_the_configured_delay(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(429, {"ok": False}))
+        session.add(FakeResponse(200, {"ok": True, "result": {"message_id": 1}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_DELIVERED)
+        self.assertEqual(slept, [5])
+
+    def test_a_wrong_token_is_never_retried(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(401, {"ok": False, "description": "Unauthorized"}))
+        session.add(FakeResponse(200, {"ok": True, "result": {}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_REJECTED_PERMANENT)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(slept, [])
+
+    def test_an_unknown_chat_id_is_never_retried(self):
+        session = TelegramPostSession()
+        session.add(
+            FakeResponse(400, {"ok": False, "description": "Bad Request: chat not found"})
+        )
+        session.add(FakeResponse(200, {"ok": True, "result": {}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_REJECTED_PERMANENT)
+        self.assertEqual(len(session.calls), 1)
+
+    def test_an_unconfirmed_outcome_is_never_retried(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(503, {"ok": False}))
+        session.add(FakeResponse(200, {"ok": True, "result": {}}))
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_UNCONFIRMED)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(slept, [])
+
+    def test_retries_are_exhausted(self):
+        import requests
+
+        session = TelegramPostSession()
+        for _ in range(4):
+            session.add(requests.exceptions.ConnectTimeout())
+        outcome, slept = self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
+        self.assertEqual(outcome, main.DELIVERY_FAILED)
+        self.assertEqual(len(session.calls), 4)
+        self.assertEqual(slept, [5, 10, 20])
+
+    def test_max_retries_zero_makes_no_retry(self):
+        import requests
+
+        session = TelegramPostSession()
+        session.add(requests.exceptions.ConnectTimeout())
+        session.add(FakeResponse(200, {"ok": True, "result": {}}))
+        outcome, slept = self.deliver(
+            session, self.ESTIMATE_INSIDE_HOUR, max_retries=0
+        )
+        self.assertEqual(outcome, main.DELIVERY_FAILED)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(slept, [])
+
+    def test_a_wait_beyond_the_hour_is_not_made(self):
+        import requests
+
+        # The estimate is just before the boundary, so a 20 second wait would
+        # end in the next hour and must not be made.
+        estimate = 1796119200000 + 3590 * 1000
+        session = TelegramPostSession()
+        for _ in range(4):
+            session.add(requests.exceptions.ConnectTimeout())
+        outcome, slept = self.deliver(session, estimate)
+        self.assertEqual(outcome, main.DELIVERY_FAILED)
+        self.assertIn("retry_window_exceeded", self.log_content())
+        # A wait that ends exactly on the boundary still belongs to this hour,
+        # so 5 and 10 are made; the third wait (20 seconds) would end after
+        # the boundary, so it is the one that ends the delivery.
+        self.assertEqual(slept, [5, 10])
+
+    def test_a_retry_after_beyond_the_hour_is_not_made(self):
+        estimate = 1796119200000 + 3595 * 1000
+        session = TelegramPostSession()
+        session.add(
+            FakeResponse(429, {"ok": False, "parameters": {"retry_after": 30}})
+        )
+        outcome, slept = self.deliver(session, estimate)
+        self.assertEqual(outcome, main.DELIVERY_FAILED)
+        self.assertIn("retry_window_exceeded", self.log_content())
+        self.assertEqual(slept, [])
+
+    def test_the_delays_follow_the_configured_schedule(self):
+        import requests
+
+        session = TelegramPostSession()
+        for _ in range(4):
+            session.add(requests.exceptions.ConnectTimeout())
+        outcome, slept = self.deliver(
+            session, self.ESTIMATE_INSIDE_HOUR, delays=[7, 9, 11], max_retries=3
+        )
+        self.assertEqual(slept, [7, 9, 11])
+
+    def test_no_secret_reaches_the_log(self):
+        import requests
+
+        session = TelegramPostSession()
+        for _ in range(4):
+            session.add(requests.exceptions.ConnectTimeout())
+        self.deliver(session, self.ESTIMATE_INSIDE_HOUR)
         content = self.log_content()
         self.assertNotIn(self.BOT_TOKEN, content)
         self.assertNotIn(self.CHAT_ID, content)
