@@ -1,0 +1,166 @@
+{
+  "project": "Binance Futures Daily Scalping AI Analyzer",
+  "branchName": "ralph/futures-scalping-ai-analyzer",
+  "description": "Telegram-driven daily scalping AI analyzer for Binance USDⓈ-M USDT-margined perpetual futures. Reads 5 strongest and 5 weakest coins from an existing monitor report, fetches fresh Binance Futures market data and klines via the shared client, selects one LONG and one SHORT candidate using an Anthropic-compatible Messages API, validates prices/tickSize/R:R and post-analysis price touches, and sends a formatted Indonesian report to the requesting Telegram chat without modifying the legacy monitor pipeline or executing trades.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Analyzer settings and secrets loader",
+      "description": "As an operator, I want analyzer configuration and secrets validated separately from the legacy monitor so that invalid settings or missing API keys fail closed without exposing secrets or altering legacy monitor startup.",
+      "acceptanceCriteria": [
+        "Create analyzer/__init__.py and analyzer/settings.py that load and validate non-secret analyzer settings from settings.json and secrets (telegram_bot_token, ai_api_key) from secrets.json.",
+        "Validate required settings with exact types (rejecting bool wherever int is expected): telegram_allowed_user_ids (non-empty list of ints), max_report_age_minutes (int > 0, default 60), signal_validity_minutes (int > 0, default 5), analysis_deadline_seconds (int > 0, default 90), market_data_timeout_seconds (int > 0), market_data_max_snapshot_seconds (int > 0, default 15), kline_limit_per_interval (int > 0, default 30), depth_limit_selected_symbols (int > 0, default 20), sl_reference_price_type ('MARK_PRICE'), leverage_reference (20), margin_mode_reference ('CROSS'), ai_messages_url (non-empty URL string), ai_model (non-empty string), ai_api_version (non-empty string), ai_auth_mode ('x-api-key' or 'bearer'), ai_max_tokens (int > 0, default 4096), ai_timeout_seconds (int > 0, default 30), ai_max_calls_per_analysis (int > 0, default 2), ai_structured_output_supported (bool).",
+        "Parse monetary and ratio settings with decimal.Decimal (rejecting JSON floats): position_margin_allocation_pct (Decimal between 1.0 and 2.0 inclusive), target_rr (Decimal > 0, default 1.5), entry_allocation_split (dict of positive Decimals summing to 100 or 1, default 50:50), and optional reference_margin_total_usdt (None or positive Decimal).",
+        "Reject missing, empty, or placeholder telegram_bot_token and ai_api_key without ever printing or logging secret values.",
+        "Legacy main.py settings loading and existing tests in tests/test_main.py continue to pass unchanged.",
+        "Unit tests in tests/test_analyzer_settings.py cover valid config, bool-as-int rejection, float rejection for Decimal fields, missing/empty secret redaction, and optional reference_margin_total_usdt.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 1,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Market report text parser and timestamp validator",
+      "description": "As a system, I want to parse incoming Telegram market report text into structured 5-strongest and 5-weakest coin entries with strict timezone and age validation so that stale or malformed reports are rejected.",
+      "acceptanceCriteria": [
+        "Create analyzer/telegram_receiver.py with pure parsing functions that extract report_time, 5 strongest coins, and 5 weakest coins (each with symbol, 24h change percent, report price, and 24h USDT volume parsed as Decimal).",
+        "Require an explicit timezone on report_time (such as UTC or WIB); reject timestamps without a verifiable timezone.",
+        "Reject reports older than max_report_age_minutes relative to current UTC time, and reject reports further in the future than a small documented clock-skew tolerance.",
+        "Reject reports that do not contain exactly 5 strongest and 5 weakest coins, contain duplicate symbols within or across groups, or lack required numeric fields (never guess missing values or read numbers from unrelated lines).",
+        "Unit tests in tests/test_telegram_receiver.py cover valid UTC and WIB report parsing, missing timezone rejection, stale report rejection, future timestamp rejection, and duplicate coin rejection.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 2,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "Telegram single-receiver polling, authorization, and atomic state",
+      "description": "As a user, I want the bot to receive private Telegram messages from authorized user IDs through a single active receiver with atomic state persistence so that duplicate processing and token conflicts are prevented.",
+      "acceptanceCriteria": [
+        "Extend analyzer/telegram_receiver.py with single-receiver getUpdates long polling (enforcing a lock/guard so two getUpdates receivers never run concurrently for the same telegram_bot_token, and integrating with any existing receiver if present).",
+        "Filter incoming updates: accept only chat.type == 'private', message.from.id in telegram_allowed_user_ids, and non-empty message.text.",
+        "Record report_time, telegram_message_time, and program received_time separately in UTC.",
+        "Persist last_update_id, processing status, and active signal metadata in a local state file using atomic writes (tempfile.mkstemp in same directory, flush + os.fsync, os.replace) so already-processed update_ids never trigger a second analysis.",
+        "Send replies to the incoming message's chat.id (never hardcoding legacy telegram_chat_id), and record uncertain delivery status on network disconnect without automatic duplicate-risk retries.",
+        "Unit tests in tests/test_telegram_receiver.py cover unauthorized user_id rejection, non-private chat rejection, duplicate update_id skipping, single-receiver conflict guard, atomic state write, and uncertain delivery state recording.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 3,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-004",
+      "title": "Binance shared client audit and initial market data fetcher",
+      "description": "As a system, I want to fetch fresh Binance USDT-M Futures data for the 10 report coins and BTCUSDT via the repository's Binance client without interfering with the legacy monitor's round state.",
+      "acceptanceCriteria": [
+        "Audit main.BinanceClient.get, begin_round(), and cancel_round() and use the repository's Binance client in analyzer/market_data.py with an isolated client/round instance so analyzer errors never cancel or mutate legacy monitor rounds.",
+        "Fetch GET /fapi/v1/time and GET /fapi/v1/exchangeInfo (supporting short-TTL cache); filter pairs strictly to status == 'TRADING', contractType == 'PERPETUAL', quoteAsset == 'USDT', and marginAsset == 'USDT', extracting PRICE_FILTER.tickSize and LOT_SIZE.stepSize (never pricePrecision or quantityPrecision).",
+        "Fetch GET /fapi/v1/ticker/24hr?symbol= (using quoteVolume, never base asset volume), GET /fapi/v1/premiumIndex?symbol= (Mark Price and funding rate), GET /fapi/v1/ticker/bookTicker, and klines for intervals 1m, 5m, 15m, and 1h (limit kline_limit_per_interval, default 30) for the 10 report coins plus BTCUSDT.",
+        "Tag open/in-progress kline candles as provisional and separate them from closed candles, preserving each candle's open/close timestamps.",
+        "Abort analysis if BTCUSDT or shared endpoints (/fapi/v1/time, /fapi/v1/exchangeInfo) fail, or if either strongest or weakest group has zero valid coins; mark individual failed coins invalid without dropping valid coins.",
+        "Respect Binance rate limits (HTTP 429 Retry-After pause and HTTP 418 halt) via the client without blind retries.",
+        "Unit tests in tests/test_market_data.py verify no direct HTTP bypass of the Binance client, quoteVolume vs volume usage, PERPETUAL/TRADING filtering, provisional vs closed kline separation, and partial vs fatal failure handling.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 4,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-005",
+      "title": "Selected-candidate depth and post-analysis touch verification",
+      "description": "As a system, I want to fetch order book depth for selected candidates and verify via aggTrades and Mark Price klines that Entry, SL, and TP were not already touched before sending.",
+      "acceptanceCriteria": [
+        "Extend analyzer/market_data.py to fetch GET /fapi/v1/depth?symbol=&limit=20 for the selected LONG and SHORT candidates.",
+        "Implement post-analysis re-check fetching latest price, Mark Price, Bid/Ask, depth, GET /fapi/v1/aggTrades since analysis time (for Entry and TP touch detection), and GET /fapi/v1/markPriceKlines (1m) since analysis time (for SL touch detection using MARK_PRICE).",
+        "Invalidate candidate conservatively if the Mark Price 1m candle covering analysis time cannot be separated cleanly and its range touches SL, or if Entry was already passed or SL/TP was touched before sending (never relying on last price alone).",
+        "Reject snapshot data older than market_data_max_snapshot_seconds.",
+        "Unit tests in tests/test_market_data.py cover aggTrades Entry/TP touch invalidation, markPriceKlines SL touch invalidation, conservative ambiguous-candle invalidation, and stale snapshot rejection.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 5,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-006",
+      "title": "Anthropic-compatible AI client and prompt builder",
+      "description": "As a system, I want to send structured market data to an Anthropic-compatible Messages API endpoint and safely handle responses, retries, timeouts, and secrets.",
+      "acceptanceCriteria": [
+        "Create analyzer/ai_client.py that sends POST requests to the exact ai_messages_url (never appending /v1/messages if already present).",
+        "Send exactly one configured auth header (x-api-key or Authorization: Bearer, never both), anthropic-version, explicit ai_model, and ai_max_tokens; include output_config.format JSON schema when ai_structured_output_supported is true.",
+        "Build prompts that pass market data (closed/provisional klines, BTCUSDT, bookTicker, quoteVolume, funding rate, depth) as data only, instruct the AI to treat report text strictly as untrusted data, and grant no tools or external access.",
+        "Validate HTTP status, content blocks, and stop_reason; reject max_tokens truncation, refusals, and empty responses.",
+        "Enforce at most ai_max_calls_per_analysis (2) calls per round (1 initial + 1 repair/retry) with ai_timeout_seconds (30s) per call, and ensure ai_api_key never appears in logs or error messages.",
+        "Unit tests in tests/test_ai_client.py cover exact URL preservation, auth header exclusivity, max_tokens/refusal/empty rejection, max-2-call limit, and zero secret leakage in logs.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 6,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-007",
+      "title": "AI output schema, tickSize/R:R validator, and allocation simulator",
+      "description": "As a user, I want every AI candidate strictly validated for schema, price direction, tickSize compliance, R:R calculation, and 20x Cross allocation simulation before any report is built.",
+      "acceptanceCriteria": [
+        "Create analyzer/analysis_validator.py that validates AI JSON against the AI Output Schema: both long and short objects present, symbol belongs to respective top-5/bottom-5 group, confidence in {TINGGI, SEDANG, RENDAH}, positive Decimal prices, 1-2 Entries, 1 SL, 1-3 TPs, non-empty reason list, and no extra fields.",
+        "Enforce price direction and ordering: LONG SL < Entry 2 < Entry 1 < TP1 < TP2 < TP3 (and Entry 1 below last price for pullback), SHORT SL > Entry 2 > Entry 1 > TP1 > TP2 > TP3 (and Entry 1 above last price for bounce); reject reversed directions, zero/negative/NaN values, or wrong Entry/TP ordering.",
+        "Round/snap prices to Binance PRICE_FILTER.tickSize using fixed Decimal rounding rules (never pricePrecision), then re-run all ordering and R:R validations; reject if adjustment breaks validity.",
+        "Compute per-Entry R:R against TP1 ((TP1 - Entry)/(Entry - SL) for LONG; (Entry - TP1)/(SL - Entry) for SHORT); mark R:R < target_rr (1.5) as DI BAWAH TARGET without hiding the candidate.",
+        "Compute simulated average entry price, simulated combined R:R, and estimated 20x Cross allocation/notional from entry_allocation_split and optional reference_margin_total_usdt (omitting nominal amounts if reference_margin_total_usdt is unset, and never fabricating liquidation price or claiming 1-2% caps max loss).",
+        "Unit tests in tests/test_analysis_validator.py cover schema rejection, reversed direction, wrong Entry/TP order, tickSize snapping + re-validation, R:R < 1.5 warning vs >= 1.5 pass, and 1%/1.5%/2% allocation & split calculations.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 7,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-008",
+      "title": "Indonesian Telegram report builder",
+      "description": "As a user, I want validated candidates rendered into a fixed, mobile-readable Indonesian Telegram report with WIB timestamps, R:R status, and Cross 20x risk disclosures.",
+      "acceptanceCriteria": [
+        "Create analyzer/report_builder.py that renders the fixed Telegram Report Format using Asia/Jakarta (WIB) timestamps (Tanggal, Waktu laporan, Waktu analisis, Berlaku sampai = send_time + signal_validity_minutes).",
+        "Include Mode: CROSS | Leverage acuan: 20x, Alokasi acuan: 1-2% total margin per posisi (plus optional estimated nominal allocation when reference_margin_total_usdt is set), LONG and SHORT blocks with Penilaian, Harga saat analisis, Perubahan 24 jam, Volume 24 jam (quoteVolume USDT), Alasan, Entry 1/2, Stop Loss, Take Profit 1/2/3, R:R Entry 1/2, simulated average price and R:R, Status target R:R (MEMENUHI / DI BAWAH TARGET), Acuan pemicu SL: MARK_PRICE, and all CATATAN RISIKO items.",
+        "Display 'TIDAK ADA' for optional Entry 2 / TP2 / TP3 / simulated fields when absent, and clearly explain when one direction could not be sent due to failed final verification.",
+        "Keep report length within TELEGRAM_MAX_CHARS (4096), splitting deterministically across parts only if needed.",
+        "Unit tests in tests/test_report_builder.py cover WIB conversion, exact template layout, TIDAK ADA formatting, MEMENUHI vs DI BAWAH TARGET status, unavailable direction notice, and 4096-char split behavior.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 8,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-009",
+      "title": "End-to-end analyzer orchestrator and legacy monitor isolation",
+      "description": "As an operator, I want the analyzer pipeline orchestrated end-to-end under a 90-second deadline with candidate replacement support while keeping the legacy market monitor completely unchanged.",
+      "acceptanceCriteria": [
+        "Create analyzer/orchestrator.py wiring telegram_receiver -> market_data -> ai_client -> analysis_validator -> final market_data verification -> report_builder -> Telegram reply to incoming chat.id.",
+        "Enforce analysis_deadline_seconds (90s) across the round, notifying the user safely if the deadline is exceeded.",
+        "When final verification invalidates a candidate, allow at most one AI replacement request from the same group and run the full validation and final verification pipeline on the replacement (never reusing old Entry/SL/TP numbers).",
+        "Integrate analyzer execution entrypoint cleanly without altering legacy main.py monitor schedule, format, round state, or existing test suite.",
+        "End-to-end mocked integration tests in tests/test_analyzer_orchestrator.py cover happy path, candidate replacement after touch invalidation, group exhaustion failure, 90s deadline timeout, and regression pass of all existing tests/test_main.py tests.",
+        "Typecheck passes (python -m compileall -q main.py analyzer tests)",
+        "Tests pass (python -m unittest discover -s tests)"
+      ],
+      "priority": 9,
+      "passes": false,
+      "notes": ""
+    }
+  ]
+}
