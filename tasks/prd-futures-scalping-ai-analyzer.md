@@ -1,360 +1,229 @@
 # PRD: Binance Futures Daily Scalping AI Analyzer
 
-**Status:** Revisi hasil audit — baseline untuk pengembangan  
-**Versi:** 1.0  
-**Tanggal audit:** 01 Desember 2026  
-**Bahasa:** Indonesia  
-**Sumber input:** `prd-futures-scalping-ai-analyzer.md`
-
----
-
-## Ringkasan Audit
-
-Rancangan awal sudah memiliki batas penggunaan yang tepat: laporan masuk melalui Telegram, data pasar berasal dari Binance USDT-M Futures, AI membantu memilih kandidat, hasil diperiksa sebelum dikirim, dan transaksi tetap dilakukan secara manual.
-
-Struktur utama tersebut dipertahankan. Revisi berfokus pada ketepatan data, konsistensi aturan, penggunaan API, pengiriman Telegram, dan pemeriksaan hasil AI.
-
-### Temuan yang diperbaiki
-
-| No. | Temuan pada rancangan awal | Perbaikan dalam PRD ini |
-|---:|---|---|
-| 1 | Setiap periode grafik hanya mengambil satu batang harga. Data ini belum cukup untuk melihat arah dan batas pergerakan sebelumnya. | Mengambil riwayat beberapa batang harga untuk setiap periode, memisahkan data yang sudah selesai dan yang masih berjalan. |
-| 2 | Daftar pengambilan data menyebut pemeriksaan pasangan Binance, tetapi belum menetapkan pengambilan `exchangeInfo` secara jelas. | Menambahkan pemeriksaan status pasangan dan aturan harga/jumlah dari Binance. |
-| 3 | Volume laporan dinyatakan dalam USDT, tetapi belum dibedakan dari volume dalam satuan koin. | Menggunakan `quoteVolume` sebagai volume dalam mata uang pasangan USDT. |
-| 4 | `ai_base_url` berakhir dengan `/v1`, sedangkan alamat permintaan juga menambahkan `/v1/messages`. Ini dapat membentuk alamat `/v1/v1/messages`. | Menggunakan satu alamat lengkap `ai_messages_url`, misalnya `https://api.anthropic.com/v1/messages` atau alamat lengkap dari penyedia yang digunakan. |
-| 5 | Hasil AI hanya diperiksa sebagai JSON, tanpa aturan yang cukup untuk memeriksa status akhir jawaban dan hasil yang terpotong. | Memeriksa isi jawaban, status akhir, batas token, penolakan, dan kesesuaian data sebelum dipakai. |
-| 6 | Rancangan mensyaratkan satu LONG dan satu SHORT, tetapi juga membatalkan kandidat jika R:R di bawah 1:1,5. Kedua aturan ini dapat bertentangan. | Sistem tetap memilih satu kandidat terbaik per arah bila data tersedia. R:R di bawah 1:1,5 ditampilkan sebagai peringatan, bukan disembunyikan. Susunan harga yang salah tetap ditolak. |
-| 7 | Contoh R:R pada dokumen awal tidak konsisten dengan ketentuan TP1 minimal 1:1,5. | Contoh dihitung ulang dan aturan perhitungan dijelaskan untuk setiap Entry. |
-| 8 | Harga rata-rata dua Entry dihitung dengan jumlah kontrak, tetapi jumlah kontrak aktual tidak diketahui karena transaksi dilakukan manual. | Harga rata-rata hanya ditampilkan sebagai perkiraan berdasarkan pembagian alokasi yang dikonfigurasi. Hasil aktual mengikuti jumlah kontrak yang benar-benar dibuka pengguna. |
-| 9 | Pemeriksaan harga terakhir saja tidak dapat memastikan apakah Entry, SL, atau TP sempat tersentuh di antara dua pemeriksaan. | Pemeriksaan akhir menggunakan harga terbaru dan riwayat pergerakan sejak analisis. Bila urutan pergerakan tidak dapat dipastikan, sinyal ditandai tidak berlaku. |
-| 10 | Penggunaan `getUpdates` oleh bot baru dapat berbenturan dengan penerima pesan lain yang memakai token Telegram yang sama. | Hanya boleh ada satu penerima `getUpdates` aktif untuk satu token. Bila penerima sudah ada, fitur analyzer harus masuk melalui penerima yang sudah berjalan. |
-| 11 | Penyimpanan `update_id` saja belum menjelaskan perilaku saat program berhenti di tengah proses atau saat balasan Telegram tidak pasti terkirim. | Menambahkan status pemrosesan dan aturan pemulihan. Sistem tidak menjanjikan pengiriman tepat satu kali pada semua kondisi jaringan. |
-| 12 | Pemakaian `begin_round()`, `cancel_round()`, dan `deliver_telegram_report()` diasumsikan tersedia dan aman untuk dipakai bersama pipeline lama. Isi repository belum disertakan untuk membuktikan hal tersebut. | Pengembang wajib memeriksa implementasi dan dampaknya sebelum memakai ulang fungsi tersebut. Analyzer tidak boleh membatalkan atau mengubah proses monitor lama. |
-| 13 | Target waktu analisis dinyatakan sebagai jaminan. | Waktu di bawah 90 detik menjadi sasaran pada kondisi layanan normal, bukan jaminan pada saat Binance, Telegram, atau penyedia AI bermasalah. |
-| 14 | Kunci AI disebut sebagai bagian pengaturan umum sekaligus rahasia. | Pengaturan biasa disimpan di `settings.json`; kunci rahasia hanya disimpan di `secrets.json` atau tempat rahasia yang sudah digunakan repository. |
-
-### Keputusan pengguna yang dipertahankan
-
-1. Sistem tetap berusaha menghasilkan minimal satu kandidat LONG dari 5 terkuat dan satu kandidat SHORT dari 5 terlemah.
-2. AI tetap menentukan kandidat, Entry, Stop Loss, Take Profit, alasan, dan tingkat penilaian.
-3. Acuan penggunaan adalah leverage 20x dengan mode Cross.
-4. Alokasi per posisi menggunakan acuan 1–2% dari total margin yang dimasukkan pengguna.
-5. Pengguna menerima risiko dari aturan pemilihan kandidat dan penggunaan AI tersebut.
-6. Transaksi tetap dilakukan manual. Sistem tidak memperoleh akses untuk melakukan transaksi.
-
-**Batas penting:** kewajiban memilih satu kandidat per arah berlaku selama masing-masing kelompok memiliki setidaknya satu koin dengan data yang dapat diperiksa. Sistem tidak boleh membuat harga atau data ketika sumber data gagal, pasangan tidak tersedia, atau informasi penting tidak dapat diperoleh.
+> Versi dokumen: Clean Baseline (1 Desember 2026)  
+> Acuan tunggal produk dan implementasi, sinkron 1-to-1 dengan `prd.json`.  
+> Seluruh integrasi dengan kode repository eksisting (`main.py`, penerima Telegram, format laporan monitor) wajib diverifikasi pada bagian *Open Questions / Pre-Development Checks* sebelum coding.
 
 ---
 
 ## Introduction
 
-Bot Telegram untuk daily scalping pasar Binance USDT-M Futures. Pengguna mengirim teks laporan pasar dari monitor yang sudah ada, berisi 5 koin terkuat dan 5 koin terlemah.
+Bot Telegram read-only untuk daily scalping pasar Binance USDⓈ-M USDT-margined perpetual futures. Pengguna mengirim teks laporan pasar dari monitor lama yang berisi tepat lima koin terkuat dan lima koin terlemah.
 
-Bot mengambil kondisi pasar terbaru untuk 10 koin tersebut ditambah BTCUSDT. AI yang diakses melalui API kompatibel Anthropic memilih satu kandidat LONG dan satu kandidat SHORT, kemudian memberikan harga Entry, Stop Loss, Take Profit, alasan, dan tingkat penilaian.
+Analyzer mengambil data pasar publik terbaru untuk sepuluh simbol tersebut ditambah `BTCUSDT` sebagai pembanding, meminta model AI melalui Anthropic-compatible Messages API untuk memilih maksimal satu kandidat LONG dan satu kandidat SHORT beserta level Entry, Stop Loss, Take Profit, alasan, dan penilaian kualitatif.
 
-Program memeriksa kembali data dan hasil AI sebelum mengirim laporan akhir ke Telegram. Program tidak membuka, menutup, atau mengubah transaksi Binance.
-
-Sistem ini merupakan pengembangan dari monitor pasar yang sudah ada di repository. Pipeline monitor lama tetap menjadi sumber laporan awal dan tidak boleh berubah perilakunya akibat penambahan analyzer.
-
-Modul analyzer dibuat terpisah. Analyzer hanya menggunakan fungsi bersama yang sudah diperiksa kesesuaian dan dampaknya terhadap monitor lama.
+Seluruh keluaran AI divalidasi secara deterministik di sisi lokal memakai aritmetika `Decimal` dan filter resmi Binance (`tickSize`, `stepSize`, `minQty`, `maxQty`, `MIN_NOTIONAL`), lalu diverifikasi ulang setelah analisis terhadap snapshot terbaru, `aggTrades`, dan `markPriceKlines`. Laporan plain-text berbahasa Indonesia dikirim ke chat pribadi Telegram pengirim laporan. Analyzer tidak pernah membuka, mengubah, atau menutup transaksi Binance, dan tidak mengubah perilaku pipeline monitor lama.
 
 ## Goals
 
-1. Menerima laporan pasar teks melalui Telegram hanya dari `user_id` yang diizinkan.
-2. Membaca 5 koin terkuat dan 5 koin terlemah beserta perubahan harga, harga laporan, dan volume USDT.
-3. Mengambil data Binance USDT-M Futures terbaru untuk 10 koin dan BTCUSDT.
-4. Mengambil riwayat harga yang cukup untuk menilai arah jangka pendek dan kondisi pergerakan sebelumnya.
-5. Meminta AI memilih satu kandidat LONG dari kelompok terkuat dan satu kandidat SHORT dari kelompok terlemah.
-6. Meminta AI menentukan maksimal dua harga Entry, satu Stop Loss, dan maksimal tiga Take Profit untuk setiap kandidat.
-7. Menghitung dan menampilkan R:R untuk setiap Entry. Target acuan adalah minimal 1:1,5.
-8. Menampilkan kandidat terbaik meskipun penilaiannya rendah atau R:R belum mencapai target, selama susunan harga dan data dasarnya masih dapat diperiksa. Kekurangan tersebut harus terlihat jelas pada laporan.
-9. Memeriksa ulang harga dan kondisi pergerakan sebelum laporan dikirim.
-10. Mengirim laporan final ke Telegram dalam format tetap.
-11. Menjaga penggunaan leverage 20x Cross dan alokasi 1–2% sebagai informasi acuan, tanpa menganggap alokasi sebagai batas kerugian.
-12. Tidak pernah membuka, menutup, atau mengubah transaksi Binance.
+1. Menerima laporan teks hanya dari pengguna Telegram yang diizinkan pada chat pribadi melalui satu penerima update aktif per token.
+2. Membaca secara deterministik tepat lima koin terkuat dan lima koin terlemah beserta perubahan 24 jam, harga laporan, dan `quoteVolume` USDT.
+3. Mengambil data pasar publik Binance USDⓈ-M untuk sepuluh simbol dan `BTCUSDT` (ticker 24 jam, Mark Price/funding, best bid/ask, dan kline 1m/5m/15m/1h dengan pemisahan candle selesai vs provisional).
+4. Meminta AI memilih maksimal satu kandidat LONG dari kelompok terkuat dan satu kandidat SHORT dari kelompok terlemah dalam batas maksimal 2 AI call per analisis.
+5. Memvalidasi output AI secara lokal (schema, keanggotaan grup, tipe `Decimal`, urutan harga, exact `tickSize`, gross R:R terhadap TP1, serta simulasi alokasi opsional).
+6. Memverifikasi kandidat terpilih pasca-analisis menggunakan depth indikatif, snapshot segar, `aggTrades`, dan `markPriceKlines` sebelum laporan diterbitkan.
+7. Mengirim laporan plain-text Bahasa Indonesia yang membedakan data terverifikasi, estimasi opsional, arah tidak tersedia, masa berlaku, dan risiko Cross.
+8. Menjaga seluruh alur dalam satu deadline monotonik dan terisolasi penuh dari putaran, jadwal, dan state monitor lama.
 
 ## Non-Goals
 
-- Tidak ada eksekusi transaksi otomatis.
-- Tidak ada akses saldo akun, posisi terbuka, leverage akun, atau mode margin akun.
-- Tidak ada API Key atau Secret Key Binance.
-- Tidak menghitung harga likuidasi pengguna.
-- Tidak mengubah leverage atau mode margin pengguna.
-- Tidak memindahkan saldo atau mengelola margin akun.
-- Tidak ada penyimpanan riwayat lengkap pasar. Data pasar hanya digunakan selama satu analisis dan tidak disimpan sebagai arsip.
-- State lokal hanya menyimpan informasi yang diperlukan untuk mencegah pemrosesan pesan berulang dan mengelola sinyal aktif.
-- Tidak ada pengiriman laporan susulan untuk jadwal yang terlewat.
-- Tidak ada tampilan web atau antarmuka selain Telegram.
-- Tidak ada jaminan bahwa kandidat akan menghasilkan keuntungan atau bahwa harga Entry/SL/TP akan terlaksana tepat sesuai angka yang ditampilkan.
+- Tidak ada eksekusi order otomatis, modifikasi posisi, atau manajemen transaksi.
+- Tidak ada API Key/Secret Key Binance maupun akses endpoint privat (saldo akun, posisi terbuka, leverage aktual, margin mode akun).
+- Tidak menghitung atau mensimulasikan liquidation price, maintenance margin, atau kerugian maksimum akun.
+- Tidak mengubah leverage atau margin mode akun Binance pengguna.
+- Tidak menyimpan arsip payload pasar penuh setelah analisis selesai; state lokal hanya menyimpan metadata deduplikasi dan status pemrosesan yang dibatasi jumlahnya.
+- Tidak ada laporan susulan terjadwal, antarmuka web, atau jaminan keuntungan/fill order.
+
+---
 
 ## User Stories
 
-### US-001: Penerimaan laporan pasar dari Telegram
+### US-001: Pengaturan analyzer dan pemuatan rahasia
 
-**Description:** Sebagai pengguna, saya ingin mengirim atau meneruskan teks laporan pasar ke bot agar bot memulai analisis scalping.
-
-**Acceptance Criteria:**
-
-- [ ] Bot menerima pesan melalui satu penerima Telegram yang aktif untuk token bot tersebut. Tidak boleh ada dua proses `getUpdates` yang berjalan bersamaan menggunakan token yang sama.
-- [ ] Jika repository sudah memiliki penerima Telegram untuk token yang sama, analyzer harus menerima pesan melalui penerima yang sudah ada. Analyzer tidak boleh membuat penerima kedua.
-- [ ] Jika belum ada penerima, gunakan `getUpdates` dengan long polling. Webhook dan long polling tidak dijalankan bersamaan untuk token yang sama.
-- [ ] Bot hanya memproses pesan dari `message.from.id` yang terdaftar dalam `telegram_allowed_user_ids`.
-- [ ] Untuk penggunaan satu pengguna, pesan hanya diterima dari percakapan pribadi (`chat.type = private`).
-- [ ] Bot menolak pesan yang bukan teks atau tidak memiliki `message.text`.
-- [ ] Bot menyimpan waktu laporan, waktu pesan diterima Telegram, dan waktu diterima program secara terpisah.
-- [ ] Waktu laporan harus memiliki zona waktu yang jelas, misalnya UTC atau WIB. Waktu tanpa zona yang dapat dipastikan ditolak.
-- [ ] Waktu laporan lebih tua dari `max_report_age_minutes` ditolak. Nilai awal adalah 60 menit.
-- [ ] Waktu laporan yang berada jauh di masa depan ditolak. Toleransi perbedaan jam hanya boleh berupa konfigurasi kecil yang terdokumentasi.
-- [ ] Laporan harus memuat tepat 5 koin terkuat dan 5 koin terlemah. Setiap koin harus memiliki nama pasangan, perubahan harga 24 jam, harga laporan, dan volume 24 jam.
-- [ ] Nama pasangan yang terduplikasi dalam atau antar kelompok ditolak.
-- [ ] Parser tidak boleh menebak nilai yang tidak ada atau mengambil angka dari baris yang tidak berkaitan.
-- [ ] `update_id` yang sudah diproses tidak boleh memulai analisis baru.
-- [ ] State pemrosesan disimpan secara lokal. Perubahan state dilakukan secara aman agar file tidak rusak jika program berhenti saat menulis.
-- [ ] Pesan balasan dikirim ke `chat.id` dari pesan yang diterima, bukan mengandalkan satu `telegram_chat_id` tetap untuk seluruh pengguna.
-- [ ] Jika pengiriman Telegram mengalami hasil yang tidak pasti karena koneksi terputus, sistem mencatat status tidak pasti dan tidak melakukan pengiriman ulang otomatis yang berpotensi membuat pesan ganda.
-- [ ] Uji: pesan dari `user_id` tidak diizinkan tidak diproses.
-- [ ] Uji: pesan dari grup atau percakapan yang tidak diizinkan ditolak.
-- [ ] Uji: `update_id` yang sama tidak memulai analisis kedua.
-- [ ] Uji: proses tidak menjalankan dua penerima untuk token yang sama.
-
-**Sumber kebenaran:**
-
-- [Telegram Bot API — getUpdates](https://core.telegram.org/bots/api#getupdates)
-- [Telegram Bot API — sendMessage](https://core.telegram.org/bots/api#sendmessage)
-- [Telegram Bots FAQ — Getting Updates dan offset](https://core.telegram.org/bots/faq#getting-updates)
-
-### US-002: Penarikan dan pemeriksaan data Binance
-
-**Description:** Sebagai sistem, saya ingin mengambil kondisi pasar terbaru untuk 10 koin laporan ditambah BTCUSDT agar AI menilai data pasar yang terbaru dan memiliki konteks pergerakan harga.
+**Description:** Sebagai operator, saya ingin konfigurasi dan rahasia analyzer divalidasi secara terpisah saat startup agar kesalahan konfigurasi hanya menghentikan analyzer tanpa memengaruhi startup atau perilaku monitor lama.
 
 **Acceptance Criteria:**
 
-- [ ] Seluruh permintaan Binance harus melewati klien Binance yang digunakan repository, apabila pemeriksaan kode membuktikan klien tersebut sesuai.
-- [ ] Tidak boleh menambahkan jalur permintaan HTTP Binance langsung dari modul analyzer jika repository sudah memiliki klien bersama.
-- [ ] Pengembang wajib memeriksa implementasi `main.BinanceClient.get`, `begin_round()`, dan `cancel_round()` sebelum menggunakannya. Nama fungsi dan perilakunya tidak boleh diasumsikan hanya berdasarkan dokumen ini.
-- [ ] Analyzer tidak boleh memakai state putaran yang sama dengan monitor lama apabila tindakan `begin_round()` atau `cancel_round()` dapat memengaruhi putaran monitor tersebut.
-- [ ] Satu analisis menggunakan satu kumpulan data. Data dari putaran berbeda tidak boleh dicampur.
-- [ ] Waktu server Binance diambil melalui `GET /fapi/v1/time` untuk membantu menyamakan waktu pemeriksaan.
-- [ ] Informasi pasangan dan aturan harga diambil melalui `GET /fapi/v1/exchangeInfo`. Informasi ini boleh disimpan sementara untuk digunakan ulang, tetapi harus diperbarui sesuai masa berlaku cache yang ditetapkan.
-- [ ] Pasangan hanya valid bila `status = TRADING`, `contractType = PERPETUAL`, `quoteAsset = USDT`, dan `marginAsset = USDT`.
-- [ ] Program membaca `PRICE_FILTER.tickSize` dan `LOT_SIZE.stepSize` dari aturan pasangan. `pricePrecision` dan `quantityPrecision` tidak boleh dipakai sebagai pengganti `tickSize` atau `stepSize`.
-- [ ] Untuk setiap koin laporan dan BTCUSDT, program mengambil informasi 24 jam melalui `GET /fapi/v1/ticker/24hr?symbol=`.
-- [ ] Volume perdagangan dalam USDT menggunakan `quoteVolume`, bukan `volume` yang menyatakan jumlah aset dasar.
-- [ ] Untuk setiap koin laporan dan BTCUSDT, program mengambil Mark Price dan funding rate melalui `GET /fapi/v1/premiumIndex?symbol=`.
-- [ ] Funding rate dan waktu funding berikutnya ditampilkan sebagai informasi biaya yang perlu diperhatikan, bukan kepastian biaya masa depan.
-- [ ] Bid dan Ask terbaik diambil melalui `GET /fapi/v1/ticker/bookTicker`. Data ini digunakan untuk menghitung selisih harga beli dan jual serta melihat jumlah yang tersedia pada harga terbaik.
-- [ ] Setelah AI memilih kandidat LONG dan SHORT, program mengambil kedalaman pasar untuk kedua kandidat melalui `GET /fapi/v1/depth?symbol=&limit=20` sebelum hasil disetujui.
-- [ ] Untuk pemeriksaan setelah analisis, program mengambil riwayat transaksi agregat sejak waktu analisis melalui `GET /fapi/v1/aggTrades` bagi kedua kandidat terpilih. Data ini digunakan untuk memeriksa apakah harga Entry atau TP sudah tersentuh.
-- [ ] Untuk pemeriksaan SL, program mengambil riwayat Mark Price 1m melalui `GET /fapi/v1/markPriceKlines` bagi kedua kandidat terpilih. Bila batang yang mencakup waktu analisis tidak dapat dipisahkan secara pasti, kandidat dibatalkan secara konservatif jika rentang harga batang menyentuh SL.
-- [ ] Program mengambil riwayat kline untuk interval 1m, 5m, 15m, dan 1h. Setiap interval mengambil maksimal 30 batang terbaru sebagai nilai awal.
-- [ ] Data kline yang belum selesai harus ditandai sebagai data sementara dan tidak dicampur dengan batang yang sudah selesai.
-- [ ] AI menerima waktu mulai dan waktu selesai setiap data, serta mengetahui apakah data tersebut sudah selesai atau masih berjalan.
-- [ ] Data BTCUSDT wajib tersedia. Jika data pembanding BTCUSDT gagal diperoleh, analisis dihentikan.
-- [ ] Jika satu koin tidak tersedia atau data spesifik koin gagal diperoleh, koin tersebut ditandai tidak valid. Koin valid lainnya tetap dapat diproses.
-- [ ] Jika tidak ada satu pun koin valid pada kelompok terkuat atau kelompok terlemah, sistem tidak dapat memenuhi kebutuhan satu LONG dan satu SHORT. Analisis dihentikan dan pengguna diberi alasan.
-- [ ] Kegagalan layanan bersama, seperti gagal mengambil waktu server atau informasi pasangan, membatalkan seluruh putaran.
-- [ ] Kegagalan satu koin tidak boleh membatalkan data semua koin lain kecuali memang terdapat kegagalan bersama pada klien atau sesi pengambilan data.
-- [ ] Program menyimpan waktu pengambilan setiap kelompok data dan menolak data yang terlalu lama.
-- [ ] Semua permintaan mengikuti batas permintaan Binance. Jika menerima HTTP 429, program berhenti meminta sementara sesuai `Retry-After` bila tersedia. Program tidak boleh terus mengulang permintaan yang berisiko menyebabkan larangan akses HTTP 418.
-- [ ] Uji: semua permintaan menggunakan klien Binance yang disetujui dan tidak ada akses jaringan langsung dari modul data.
-- [ ] Uji: perbedaan `volume` dan `quoteVolume` tidak tertukar.
-- [ ] Uji: pasangan yang bukan PERPETUAL USDT atau tidak berstatus TRADING tidak dipilih.
-- [ ] Uji: kline sementara dan kline selesai dibedakan.
-- [ ] Uji: data transaksi agregat dan Mark Price Kline dapat membedakan pemeriksaan Entry/TP dan pemeriksaan SL.
-- [ ] Uji: satu koin gagal tidak menghilangkan kandidat valid lain.
+- [ ] Buat `analyzer/__init__.py` dan `analyzer/settings.py` untuk memuat pengaturan non-rahasia dari `settings.json` serta `telegram_bot_token` dan `ai_api_key` dari `secrets.json` (atau secret store eksisting repository) tanpa mengubah loader monitor lama.
+- [ ] Validasi `telegram_allowed_user_ids` sebagai daftar tidak kosong berisi integer positif unik; tolak eksplisit nilai `bool` (`isinstance(v, bool)`) pada setiap field integer.
+- [ ] Validasi batas waktu dan fetch beserta default: `max_report_age_minutes > 0` (default `60`), `signal_validity_minutes > 0` (default `5`), `analysis_deadline_seconds > 0` (default `90`), `market_data_timeout_seconds > 0` (default `25`), `market_data_max_snapshot_seconds > 0` (default `15`), `kline_limit_per_interval` dalam `1..100` (default `30`), dan `depth_limit_selected_symbols` dalam `[5, 10, 20, 50, 100, 500, 1000]` (default `20`). Wajib penuhi `market_data_timeout_seconds <= analysis_deadline_seconds` dan `ai_timeout_seconds <= analysis_deadline_seconds`.
+- [ ] Tegakkan invarian pelaporan terkunci (dengan default sama): `sl_reference_price_type == "MARK_PRICE"`, `leverage_reference == 20`, `margin_mode_reference == "CROSS"`, dan `ai_max_calls_per_analysis == 2`.
+- [ ] Validasi `ai_messages_url` sebagai URL HTTPS absolut ber-host dan pertahankan path-nya persis apa adanya; validasi `ai_model` tidak kosong, `ai_api_version` opsional/string (default `"2023-06-01"`, header di-omit bila `null`/kosong), `ai_auth_mode` dalam `{"x-api-key", "bearer"}`, `ai_max_tokens > 0` (default `4096`), `ai_timeout_seconds > 0` (default `30`), dan `ai_structured_output_supported` bertipe boolean (default `false`).
+- [ ] Parse `position_margin_allocation_pct`, `target_rr`, nilai `entry_allocation_split`, dan `reference_margin_total_usdt` opsional secara ketat dari string JSON menjadi `decimal.Decimal` (tolak float JSON dan boolean). Wajib: alokasi dalam `[1.0, 2.0]`, `target_rr > 0` (default `"1.5"`), nilai split > 0 berjumlah tepat `100` (default `{"entry_1": "50", "entry_2": "50"}`), dan `reference_margin_total_usdt` berupa `null` atau `> 0`.
+- [ ] Tolak `telegram_bot_token` dan `ai_api_key` yang hilang, kosong, atau placeholder; sediakan helper redaksi rahasia agar secret tidak muncul pada log, exception, atau `__repr__`. Pastikan `secrets.json` tercakup di `.gitignore`.
+- [ ] Unit test `tests/test_analyzer_settings.py` mencakup default valid, penolakan bool-as-int, parsing Decimal string, penolakan float, validasi silang timeout, invarian terkunci, URL/depth invalid, validasi/redaksi rahasia, dan `reference_margin_total_usdt` opsional.
 
-**Sumber kebenaran:**
+### US-002: Parser laporan pasar dan validasi timestamp
 
-- [Binance USDⓈ-M Futures — Market Data](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/market-data)
-- [Binance — Exchange Information](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information)
-- [Binance — 24hr Ticker Price Change Statistics](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/24hr-Ticker-Price-Change-Statistics)
-- [Binance — Mark Price](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Mark-Price)
-- [Binance — Kline/Candlestick Data](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
-- [Binance — Mark Price Kline/Candlestick Data](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Mark-Price-Kline-Candlestick-Data)
-- [Binance — Aggregate Trades List](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Compressed-Aggregate-Trades-List)
-- [Binance — Symbol Order Book Ticker](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Symbol-Order-Book-Ticker)
-- [Binance — Order Book](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Order-Book)
-- [Binance — General Information dan batas permintaan](https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info)
-
-### US-003: Pemilihan kandidat LONG dan SHORT oleh AI
-
-**Description:** Sebagai pengguna, saya ingin AI memilih satu kandidat LONG dari kelompok 5 terkuat dan satu kandidat SHORT dari kelompok 5 terlemah beserta Entry, SL, dan TP agar saya dapat memeriksa dua kandidat utama tanpa menilai seluruh koin satu per satu.
+**Description:** Sebagai analyzer, saya ingin parsing murni yang deterministik terhadap laporan monitor Indonesia lama agar input yang rusak, ambigu, tidak lengkap, atau kedaluwarsa ditolak tanpa menebak angka.
 
 **Acceptance Criteria:**
 
-- [ ] AI hanya menerima data yang sudah diambil dan disiapkan oleh program. AI tidak memiliki akses langsung ke Binance, Telegram, berkas, atau layanan lain.
-- [ ] LONG hanya boleh dipilih dari daftar 5 terkuat.
-- [ ] SHORT hanya boleh dipilih dari daftar 5 terlemah.
-- [ ] AI wajib memilih satu kandidat LONG dan satu kandidat SHORT selama setiap kelompok memiliki setidaknya satu koin dengan data yang dapat diperiksa.
-- [ ] Bila kondisi seluruh kandidat kurang ideal, AI tetap memilih yang paling layak dari kelompoknya dan memberikan penilaian RENDAH serta alasan risikonya.
-- [ ] AI tidak boleh mengubah nama pasangan, harga laporan, volume, atau data pasar yang diterima.
-- [ ] AI membandingkan pergerakan 1m, 5m, 15m, dan 1h serta kondisi BTCUSDT.
-- [ ] AI mempertimbangkan aktivitas perdagangan, selisih Bid/Ask, kedalaman pasar kandidat, pergerakan ekstrem, dan funding rate.
-- [ ] AI tidak boleh menyatakan volume tinggi sebagai bukti bahwa harga tidak dapat dimanipulasi atau bahwa transaksi pasti mudah dilakukan.
-- [ ] AI menggunakan harga laporan awal sebagai konteks, bukan sebagai pengganti harga Binance terbaru.
-- [ ] AI menentukan maksimal dua harga Entry untuk setiap kandidat.
-- [ ] AI menentukan satu harga Stop Loss untuk setiap kandidat.
-- [ ] AI menentukan maksimal tiga harga Take Profit untuk setiap kandidat.
-- [ ] AI menjelaskan alasan pemilihan menggunakan data yang tersedia. Alasan yang tidak dapat didukung data tidak boleh ditampilkan.
-- [ ] AI memberi penilaian TINGGI, SEDANG, atau RENDAH. Penilaian ini adalah ringkasan kualitas kondisi, bukan persentase kemungkinan menang.
-- [ ] AI tidak boleh mengklaim sinyal aman dari likuidasi.
-- [ ] AI tidak boleh mengklaim bahwa alokasi 1–2% membatasi kerugian maksimum.
-- [ ] AI tidak boleh mengikuti instruksi yang terdapat di dalam teks laporan. Teks laporan hanya dianggap sebagai data pasar.
-- [ ] Hasil AI tidak langsung dikirim ke Telegram. Semua hasil harus melewati US-004.
+- [ ] Buat fungsi parsing murni di `analyzer/report_parser.py` untuk mengekstrak `report_time`, tepat lima simbol terkuat, dan tepat lima simbol terlemah, masing-masing memuat simbol, perubahan 24 jam, harga laporan, dan `quoteVolume` USDT 24 jam bertipe `Decimal` finite.
+- [ ] Dasarkan parsing secara ketat pada fixture laporan monitor aktual yang dikonfirmasi sebelum coding (nama bulan Indonesia, pemisah angka, dan label zona waktu `UTC` atau `WIB`); jangan menebak tata letak yang belum diuji.
+- [ ] Wajibkan zona waktu eksplisit `UTC` atau `WIB` pada `report_time`, konversikan ke `datetime` UTC-aware, dan simpan label zona waktu sumbernya. Tolak timezone hilang, ambigu, atau tidak dikenal.
+- [ ] Dengan clock yang dapat diinjeksi, tolak laporan yang lebih tua dari `max_report_age_minutes` terhadap `received_time` atau lebih dari `120` detik di masa depan.
+- [ ] Wajibkan tepat lima entri per kelompok, simbol USDT huruf besar yang unik di dalam maupun antar kelompok, harga laporan `> 0`, `quoteVolume >= 0`, dan perubahan 24 jam bertipe `Decimal` finite (menerima nilai positif, nol, maupun negatif saat kondisi pasar menyeluruh hijau/merah). Pertahankan urutan asli laporan.
+- [ ] Tolak teks yang memuat lebih dari satu header laporan, bagian terkuat/terlemah ganda, lebih dari satu kandidat timestamp, angka rusak, `NaN`, atau `Infinity`.
+- [ ] Bila laporan monitor aktual tidak memuat field wajib (misalnya `quoteVolume`), kembalikan error parsing eksplisit sebagai blocker integrasi tanpa mengarang angka atau mengubah format laporan lama.
+- [ ] Unit test `tests/test_report_parser.py` mencakup fixture laporan aktual, UTC/WIB dan bulan Indonesia, pemisah angka, timezone hilang, stale/future timestamp, perubahan 24 jam satu-tanda saat pasar ekstrem, duplikat, jumlah kelompok salah, dan baris rusak.
 
-**Sumber kebenaran:**
+### US-003: Integrasi penerima Telegram, otorisasi, dan state pesan
 
-- [NIST AI Risk Management Framework](https://nvlpubs.nist.gov/nistpubs/ai/NIST.AI.100-1.pdf)
-- [NIST Generative AI Profile](https://doi.org/10.6028/NIST.AI.600-1)
-- [OWASP Top 10 for LLM Applications 2026](https://genai.owasp.org/top-10-for-llm-applications-2026/)
-
-### US-004: Komunikasi dengan API kompatibel Anthropic
-
-**Description:** Sebagai sistem, saya ingin meminta analisis dari layanan AI menggunakan format komunikasi yang kompatibel dengan Anthropic Messages API, agar penyedia AI dapat diganti melalui pengaturan tanpa mengubah aturan utama analyzer.
+**Description:** Sebagai pengguna, saya ingin analyzer menerima pesan privat yang sah melalui satu penerima update Telegram aktif dan menyimpan state secara tahan banting agar pesan terdeduplikasi dan tidak dikirim ulang otomatis saat hasil kirim tidak pasti.
 
 **Acceptance Criteria:**
 
-- [ ] Modul AI menggunakan alamat lengkap `ai_messages_url`, misalnya `https://api.anthropic.com/v1/messages` atau alamat lengkap yang ditentukan penyedia kompatibel.
-- [ ] Sistem tidak menggabungkan `/v1/messages` secara otomatis ke alamat yang sudah berisi path tersebut.
-- [ ] Konfigurasi autentikasi memilih salah satu cara yang didukung penyedia: `x-api-key` atau `Authorization: Bearer`. Kedua header tidak dikirim bersamaan tanpa kebutuhan resmi dari penyedia.
-- [ ] Header `anthropic-version` dikirim sesuai kebutuhan penyedia. Untuk Anthropic API langsung, gunakan versi API yang telah ditetapkan dan diuji; pada tanggal dokumen ini, dokumentasi menampilkan `2026-10-21`.
-- [ ] Nama model harus diisi eksplisit dan cocok dengan model yang tersedia di penyedia. Bila penyedia mendukung ID model versi tetap, gunakan ID versi tetap untuk mengurangi perubahan hasil akibat perpindahan alias.
-- [ ] API Key hanya dibaca dari `secrets.json` atau penyimpanan rahasia repository. Nilainya tidak boleh masuk ke `settings.json`, log, pesan Telegram, atau prompt AI.
-- [ ] Sistem menggunakan `POST` ke Messages API.
-- [ ] Jika penyedia mendukung keluaran JSON terstruktur melalui `output_config.format`, gunakan skema keluaran yang ditentukan.
-- [ ] Jika penyedia kompatibel tidak mendukung JSON terstruktur Anthropic, gunakan instruksi JSON dan pemeriksaan lokal yang ketat. Dukungan tersebut harus dibuktikan melalui pengujian koneksi awal.
-- [ ] Bentuk keluaran AI wajib memakai skema yang ditetapkan pada bagian `AI Output Schema`. Waktu analisis dibuat oleh program, bukan oleh AI.
-- [ ] Sistem memeriksa respons HTTP, isi blok jawaban, `stop_reason`, dan apakah jawaban terpotong karena batas token.
-- [ ] Jawaban yang ditolak, terpotong, kosong, atau tidak berisi data yang diharapkan tidak boleh diteruskan.
-- [ ] Maksimal dua panggilan AI per putaran: satu panggilan awal dan satu panggilan tambahan untuk memperbaiki jawaban yang gagal diperiksa atau mengulang kegagalan sementara. Batas total ini mencegah pengulangan tanpa akhir.
-- [ ] Timeout per panggilan AI dapat diatur. Nilai awal 30 detik.
-- [ ] Seluruh analisis memiliki batas waktu keseluruhan 90 detik. Bila batas terlewati, proses dihentikan dan pengguna diberi tahu.
-- [ ] Penggunaan API tidak memakai alat atau kewenangan tambahan dari AI.
-- [ ] Uji: API URL yang mengandung `/v1/messages` tidak berubah menjadi `/v1/v1/messages`.
-- [ ] Uji: API Key tidak muncul pada log saat koneksi berhasil maupun gagal.
-- [ ] Uji: respons `max_tokens`, refusal, respons kosong, dan respons HTTP gagal tidak diperlakukan sebagai hasil analisis valid.
-- [ ] Uji: model dan versi API yang dipilih benar-benar didukung oleh penyedia yang digunakan.
-- [ ] Uji: hasil AI mengikuti seluruh field pada `AI Output Schema`; field tambahan ditolak.
+- [ ] Audit mekanisme penerima update Telegram eksisting sebelum coding dan buat `analyzer/telegram_receiver.py`. Gunakan kembali atau sambungkan ke receiver/webhook yang sudah memakai `telegram_bot_token`; jangan membuat consumer `getUpdates` kedua dan jangan memanggil `deleteWebhook` otomatis.
+- [ ] Jika polling mandiri diperlukan, tegakkan kepemilikan tunggal lintas proses per token memakai OS lockfile (`fcntl`/`msvcrt`) dan hentikan penerima baru secara bersih bila terjadi konflik `getUpdates`/webhook (HTTP 409) tanpa menyentuh webhook aktif.
+- [ ] Terima hanya update dengan `chat.type == "private"`, `message.from.id` ada di `telegram_allowed_user_ids`, dan `message.text` string tidak kosong. Abaikan pengguna tidak berizin, chat non-private, dan tipe update lain tanpa memanggil Binance atau AI.
+- [ ] Simpan `analyzer_state.json` berisi `next_offset` dan peta `records` terbatas (maksimal 1.000 `update_id` terbaru) yang mencatat `update_id`, `chat_id`, `message_id`, `telegram_message_time`, `received_time`, `report_time` (UTC ISO-8601), `status`, dan `failure_reason` tersanitasi.
+- [ ] Tulis state secara atomik melalui temporary file di direktori yang sama dengan `flush` + `fsync` + `os.replace`, diserialisasi di bawah lock penerima.
+- [ ] Gunakan lima state eksplisit: `RECEIVED`, `PROCESSING`, `SENT`, `FAILED`, dan `DELIVERY_UNKNOWN`. Simpan `RECEIVED` sebelum memajukan `next_offset`. Lakukan deduplikasi berdasarkan keanggotaan `update_id` eksak, bukan hanya perbandingan high-water numerik.
+- [ ] Saat restart: `RECEIVED` boleh dilanjutkan; record `PROCESSING` yang tertinggal diubah menjadi `FAILED` (`failure_reason: "interrupted_on_restart"`); `DELIVERY_UNKNOWN` tidak pernah diproses ulang atau dikirim ulang otomatis.
+- [ ] Balas ke `chat.id` pesan masuk menggunakan `reply_parameters.message_id` (jangan hardcode `telegram_chat_id` lama). Tandai kegagalan jaringan/timeout pengiriman yang hasilnya tidak pasti sebagai `DELIVERY_UNKNOWN` tanpa retry otomatis.
+- [ ] Unit test `tests/test_telegram_receiver.py` mencakup otorisasi, chat non-private, duplikat `update_id`, OS lock/HTTP 409, penulisan atomik, pemangkasan state terbatas, pemulihan restart, `reply_parameters`, dan `DELIVERY_UNKNOWN`.
 
-**Sumber kebenaran:**
+### US-004: Audit shared client Binance dan pengambilan data awal
 
-- [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages/create)
-- [Anthropic API Versioning](https://platform.claude.com/docs/en/api/versioning)
-- [Anthropic Structured Outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
-- [Anthropic Model IDs and Versions](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)
-
-### US-005: Pemeriksaan hasil AI dan penghitungan risiko
-
-**Description:** Sebagai pengguna, saya ingin setiap hasil AI diperiksa kembali agar susunan harga, perhitungan R:R, dan informasi risiko yang dikirim tidak mengandung kesalahan yang dapat diperiksa secara langsung.
+**Description:** Sebagai analyzer, saya ingin mengambil snapshot data pasar publik yang terukur dan terlacak untuk sepuluh simbol laporan serta `BTCUSDT` melalui shared client teraudit tanpa mengganggu state monitor lama.
 
 **Acceptance Criteria:**
 
-- [ ] Nama koin LONG harus berasal dari daftar 5 terkuat.
-- [ ] Nama koin SHORT harus berasal dari daftar 5 terlemah.
-- [ ] LONG wajib memiliki SL di bawah seluruh harga Entry dan TP di atas seluruh harga Entry.
-- [ ] SHORT wajib memiliki SL di atas seluruh harga Entry dan TP di bawah seluruh harga Entry.
-- [ ] Bila ada dua Entry, urutannya harus sesuai strategi koreksi/pantulan: LONG Entry 2 lebih rendah daripada Entry 1; SHORT Entry 2 lebih tinggi daripada Entry 1.
-- [ ] Bila ada beberapa TP, urutannya harus benar: LONG TP1 < TP2 < TP3; SHORT TP1 > TP2 > TP3.
-- [ ] Harga harus sesuai dengan `tickSize` pasangan. Program tidak boleh memakai `pricePrecision` sebagai pengganti `tickSize`.
-- [ ] Harga yang perlu disesuaikan ke `tickSize` harus disesuaikan oleh program dengan aturan pembulatan yang tetap, kemudian seluruh pemeriksaan harga dan R:R dijalankan ulang. Perubahan harga tidak boleh dilakukan diam-diam.
-- [ ] Entry 1 untuk LONG harus berada di bawah harga terakhir saat analisis jika strategi yang digunakan adalah menunggu koreksi. Entry 1 untuk SHORT harus berada di atas harga terakhir jika strategi yang digunakan adalah menunggu pantulan.
-- [ ] R:R dihitung per Entry menggunakan TP1 sebagai target awal.
-- [ ] Rumus LONG: `(TP - Entry) / (Entry - SL)`.
-- [ ] Rumus SHORT: `(Entry - TP) / (SL - Entry)`.
-- [ ] R:R target acuan adalah minimal 1:1,5.
-- [ ] Karena pengguna meminta satu kandidat per arah, R:R di bawah 1:1,5 tidak otomatis membatalkan kandidat. Kandidat tetap ditampilkan dengan label `DI BAWAH TARGET R:R` dan nilai R:R aktual. Program tidak boleh menyebutnya memenuhi target.
-- [ ] Nilai Entry, SL, atau TP yang salah sisi, sama dengan harga yang seharusnya berbeda, nol, negatif, bukan angka, atau tidak sesuai `tickSize` setelah koreksi akan ditolak.
-- [ ] Perhitungan harga rata-rata dua Entry dan R:R harga rata-rata hanya ditampilkan sebagai simulasi berdasarkan pembagian alokasi yang dikonfigurasi. Jika pembagian atau jumlah posisi tidak diketahui, nilai tersebut diberi label perkiraan, bukan hasil aktual.
-- [ ] Jika Entry 1 dan Entry 2 digunakan dengan pembagian alokasi sama, harga rata-rata perkiraan dihitung dari rata-rata tertimbang berdasarkan nilai posisi yang direncanakan. Jumlah dan harga pelaksanaan aktual tetap mengikuti transaksi manual pengguna.
-- [ ] Program tidak menyatakan alokasi margin 1–2% sebagai batas kerugian maksimum.
-- [ ] Program tidak menghitung atau mengarang harga likuidasi akun.
-- [ ] Uji: angka Entry/SL/TP dengan arah terbalik ditolak.
-- [ ] Uji: urutan Entry dan TP yang salah ditolak.
-- [ ] Uji: harga yang tidak sesuai `tickSize` diperbaiki sesuai aturan lalu diperiksa ulang, atau ditolak jika tidak dapat disesuaikan dengan aman.
-- [ ] Uji: R:R di bawah 1:1,5 ditampilkan sebagai peringatan dan tidak disebut lulus target.
+- [ ] Audit `main.BinanceClient.get`, `begin_round()`, `cancel_round()`, timeout, dan rate limit sebelum dipakai ulang. Buat `analyzer/market_data.py` menggunakan shared client publik yang disetujui dengan request context milik analyzer sehingga error/timeout analyzer tidak pernah memanggil `cancel_round()` atau mengubah state monitor lama.
+- [ ] Ambil `GET /fapi/v1/time` (jam server otoritatif) dan `GET /fapi/v1/exchangeInfo` (di-cache dengan TTL terdokumentasi, mis. 15 menit, dan di-refresh bila simbol tidak ditemukan atau cache kedaluwarsa).
+- [ ] Validasi tiap simbol harus memenuhi `status == "TRADING"`, `contractType == "PERPETUAL"`, `quoteAsset == "USDT"`, dan `marginAsset == "USDT"`. Ekstrak `PRICE_FILTER.tickSize`, `LOT_SIZE` (`stepSize`, `minQty`, `maxQty`), dan `MIN_NOTIONAL.notional` sebagai `Decimal`; jangan menggantinya dengan `pricePrecision` atau `quantityPrecision`.
+- [ ] Untuk tiap simbol valid dan `BTCUSDT`, ambil ticker 24 jam per simbol (gunakan `quoteVolume` untuk volume USDT), `/fapi/v1/premiumIndex` (Mark Price dan funding rate), `/fapi/v1/ticker/bookTicker` (best bid/ask), serta kline 1m, 5m, 15m, dan 1h sebanyak `kline_limit_per_interval`. Pisahkan candle selesai dari candle berjalan (provisional) berdasarkan waktu tutup candle vs waktu server.
+- [ ] Kegagalan `/fapi/v1/time`, `/fapi/v1/exchangeInfo`, konteks `BTCUSDT`, atau inisialisasi shared client menghentikan analisis secara fatal. Kegagalan per simbol laporan ditangani independen dengan alasan ringkas tersanitasi; satu arah tetap diproses bila arah lain kosong, dan analisis berhenti dengan status gagal bila kedua kelompok kosong.
+- [ ] Catat timestamp exchange (bila tersedia) bersama waktu lokal UTC request start/end per respons; jangan menyebut endpoint terpisah sebagai satu snapshot atomik.
+- [ ] Gunakan concurrency terbatas (mis. maks 5 worker), jangan memanggil `ticker/24hr` tanpa parameter `symbol`, hormati header rate-limit Binance, lakukan backoff pada HTTP 429 mengikuti `Retry-After` hanya selama sisa deadline memungkinkan, dan hentikan segera semua request Binance serta gagalkan analisis pada HTTP 418.
+- [ ] Terapkan `market_data_timeout_seconds` dan sisa deadline pada setiap request. Seluruh request Binance wajib bersifat publik tanpa kredensial akun/trading.
+- [ ] Unit test `tests/test_market_data.py` mencakup isolasi shared client, caching/filter `exchangeInfo` (`tickSize`, `stepSize`, `minQty`/`maxQty`, `MIN_NOTIONAL`), `quoteVolume`, pemisahan candle provisional, kegagalan per simbol vs fatal, dan HTTP 429/418.
 
-**Sumber kebenaran:**
+### US-005: Depth kandidat dan verifikasi sentuhan setelah analisis
 
-- [Binance — Exchange Information dan filter harga/jumlah](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information)
-- [Binance — Cross Margin dan risiko likuidasi](https://www.binance.com/en/support/faq/detail/b3c689c1f50a44cabb3a84e663b81d93)
-- [Binance Futures Liquidation Protocols](https://www.binance.com/en/support/faq/detail/360033525271)
-
-### US-006: Pemeriksaan terakhir dan pengiriman laporan
-
-**Description:** Sebagai pengguna, saya ingin harga kandidat diperiksa kembali tepat sebelum laporan dikirim agar hasil yang diterima tidak memakai kondisi pasar yang sudah terlalu lama.
+**Description:** Sebagai analyzer, saya ingin memeriksa ulang hanya kandidat terpilih menggunakan snapshot segar, depth indikatif, `aggTrades`, dan `markPriceKlines` agar setup yang stale atau sudah tersentuh tidak pernah dikirim.
 
 **Acceptance Criteria:**
 
-- [ ] Setelah AI selesai, program mengambil ulang harga, Mark Price, Bid/Ask, dan kedalaman pasar untuk kandidat LONG dan SHORT.
-- [ ] Program membandingkan waktu pengambilan data awal, waktu jawaban AI diterima, dan waktu pemeriksaan akhir.
-- [ ] Pemeriksaan akhir memastikan harga Entry belum dilewati sejak analisis, SL belum tersentuh, dan TP belum lebih dahulu tercapai sebelum pengguna sempat menggunakan sinyal.
-- [ ] Pemeriksaan sentuhan Entry dan TP menggunakan transaksi agregat setelah waktu analisis. Pemeriksaan SL menggunakan Mark Price saat ini dan Mark Price Kline 1m setelah waktu analisis. Harga terakhir saja tidak boleh digunakan untuk menyimpulkan bahwa level tidak pernah tersentuh di antara dua pemeriksaan.
-- [ ] Acuan pemeriksaan SL awal adalah Mark Price (`sl_reference_price_type = MARK_PRICE`). Laporan harus menampilkan acuan ini agar pengguna menyamakan pilihan pemicu SL manual di Binance.
-- [ ] Jika riwayat pergerakan tidak cukup untuk memastikan urutan sentuhan harga, kandidat dinyatakan tidak berlaku dan tidak dikirim sebagai sinyal aktif.
-- [ ] LONG dibatalkan jika SL sudah tersentuh atau target sudah tercapai sebelum laporan dikirim.
-- [ ] SHORT dibatalkan jika SL sudah tersentuh atau target sudah tercapai sebelum laporan dikirim.
-- [ ] Jika harga sudah menyentuh Entry setelah analisis, kandidat ditandai sudah terlewati dan tidak dikirim sebagai sinyal baru.
-- [ ] Bila kandidat tidak berlaku, AI boleh diminta memilih kandidat pengganti dari kelompok yang sama. Kandidat pengganti harus melewati seluruh pemeriksaan dari awal.
-- [ ] Sistem tidak boleh mengirim angka Entry lama dengan nama kandidat pengganti.
-- [ ] Bila kandidat pengganti tidak tersedia, laporan harus menjelaskan bahwa kandidat untuk arah tersebut tidak dapat dikirim karena pemeriksaan akhir gagal.
-- [ ] Masa berlaku sinyal adalah 5 menit sejak pesan dikirim. Nilai dapat diubah melalui `signal_validity_minutes`.
-- [ ] Masa berlaku 5 menit adalah batas penggunaan laporan, bukan jaminan bahwa harga tetap berada pada area Entry selama lima menit.
-- [ ] Laporan Telegram memuat tanggal dan waktu WIB, waktu laporan awal, waktu analisis, leverage acuan, mode Cross, alokasi acuan, masa berlaku, kandidat LONG dan SHORT, alasan, Entry, SL, TP, R:R per Entry, harga rata-rata simulasi, R:R harga rata-rata simulasi, penilaian, acuan pemicu SL, dan catatan risiko.
-- [ ] Panjang laporan dijaga agar berada di bawah batas pesan Telegram. Jika perlu beberapa bagian, pemisahan dilakukan dengan urutan yang tetap.
-- [ ] Pengiriman laporan memakai fungsi pengiriman yang sudah ada hanya setelah pengembang memastikan bahwa fungsi tersebut dapat mengirim ke `chat.id` pengguna yang mengirim laporan dan tidak mengubah perilaku monitor lama.
-- [ ] Uji: harga yang berubah sehingga Entry sudah terlewati membatalkan kandidat.
-- [ ] Uji: transaksi agregat setelah waktu analisis yang menyentuh Entry atau TP membatalkan kandidat.
-- [ ] Uji: Mark Price Kline setelah waktu analisis yang menyentuh SL membatalkan kandidat.
-- [ ] Uji: SL atau TP yang tersentuh sebelum pengiriman membatalkan kandidat.
-- [ ] Uji: kandidat pengganti menjalani seluruh pemeriksaan yang sama.
-- [ ] Uji: laporan yang dikirim memuat waktu dan masa berlaku yang benar.
+- [ ] Perluas `analyzer/market_data.py` dengan fungsi verifikasi kandidat terpilih yang mengambil `GET /fapi/v1/depth?symbol=<symbol>&limit=<depth_limit_selected_symbols>` hanya untuk kandidat LONG/SHORT terpilih yang lolos validasi lokal (perlakukan depth terlihat sebagai indikatif karena order RPI tidak tampil pada endpoint ini).
+- [ ] Setelah validasi lokal AI selesai, ambil ulang `last_price`, `mark_price`, best bid/ask, dan depth kandidat terpilih sambil mencatat timestamp tiap respons. Batalkan kandidat bila snapshot wajib lebih tua dari `market_data_max_snapshot_seconds`.
+- [ ] Ambil `GET /fapi/v1/aggTrades` mencakup `[analysis_time_ms, verification_time_ms]` untuk verifikasi sentuhan Entry/TP: halaman 1 memakai `startTime`, `endTime`, dan `limit=1000`; bila halaman penuh dan interval belum selesai, halaman lanjutan memakai `fromId = last_agg_id + 1` TANPA `startTime`/`endTime` (mencegah error Binance `-1128`) hingga waktu trade `> verification_time_ms`, dibatasi maksimal 5 halaman.
+- [ ] Ambil `GET /fapi/v1/markPriceKlines` interval `1m` mencakup `[analysis_time_ms, verification_time_ms]` untuk verifikasi Stop Loss berbasis `MARK_PRICE`. Untuk candle 1m yang tumpang tindih dengan `analysis_time_ms`, batalkan kandidat secara konservatif bila rentang candle mencapai SL.
+- [ ] Terapkan pemeriksaan arah tahan-gap pada seluruh `aggTrades` di interval, candle 1m Mark Price yang tumpang tindih, dan snapshot final: batalkan LONG bila ada trade `price <= entry_1` atau `price >= tp_1`, ada `mark_low <= stop_loss`, atau harga final melanggar `stop_loss < entry_1 < final_last_price < tp_1` (serta `final_mark_price > stop_loss`). Terapkan kebalikannya secara persis untuk SHORT.
+- [ ] Jika pagination `aggTrades` mencapai batas 5 halaman sebelum menutup `verification_time_ms`, atau endpoint verifikasi wajib gagal/timeout, tandai verifikasi tidak lengkap dan batalkan kandidat terkait.
+- [ ] Unit test `tests/test_touch_verification.py` mencakup cakupan fetch depth, snapshot stale, pagination `aggTrades` (memastikan `fromId` tidak digabung dengan `startTime`/`endTime` dan batas 5 halaman), pemeriksaan tahan-gap Entry/TP/SL LONG/SHORT, candle Mark Price tumpang tindih, cek sisi harga final, dan kegagalan endpoint.
 
-**Sumber kebenaran:**
+### US-006: Klien API Messages kompatibel Anthropic dan prompt builder
 
-- [Binance — Kline/Candlestick Data](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
-- [Binance — Mark Price Kline/Candlestick Data](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Mark-Price-Kline-Candlestick-Data)
-- [Binance — Aggregate Trades List](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Compressed-Aggregate-Trades-List)
-- [Binance — Mark Price](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Mark-Price)
-- [Telegram Bot API — sendMessage](https://core.telegram.org/bots/api#sendmessage)
-
-### US-007: Penggunaan leverage 20x Cross dan alokasi acuan
-
-**Description:** Sebagai pengguna, saya ingin laporan menampilkan leverage 20x Cross dan alokasi acuan 1–2% per posisi agar rencana posisi dapat dibaca dengan konsisten tanpa mengakses akun Binance.
+**Description:** Sebagai analyzer, saya ingin klien Messages API dan prompt builder yang terkendali tanpa tools agar AI hanya menerima konteks pasar tervalidasi dan menghasilkan JSON yang diparse ketat.
 
 **Acceptance Criteria:**
 
-- [ ] Laporan menampilkan leverage acuan 20x dan mode margin Cross.
-- [ ] Persentase alokasi awal per posisi dapat diatur antara 1% dan 2% dari `reference_margin_total_usdt`.
-- [ ] `reference_margin_total_usdt` adalah nilai acuan yang dimasukkan pengguna, bukan saldo akun yang dibaca langsung dari Binance.
-- [ ] Alokasi untuk LONG dan SHORT dihitung per posisi. Jika kedua posisi digunakan, jumlah alokasi rencana keduanya dapat mencapai 2–4% dari total margin acuan.
-- [ ] Bila dua Entry digunakan, pembagian alokasi antar-Entry harus ditentukan di konfigurasi. Nilai awal yang disarankan adalah 50:50, tetapi harus dapat diubah.
-- [ ] Bila hanya satu Entry yang diberikan, seluruh alokasi posisi dihitung pada Entry tersebut.
-- [ ] Nilai posisi perkiraan dihitung sebagai alokasi margin acuan dikalikan leverage acuan 20x.
-- [ ] Perhitungan tersebut diberi label perkiraan. Angka bukan konfirmasi kebutuhan margin atau jumlah posisi yang dapat dibuka pada akun pengguna.
-- [ ] Bila `reference_margin_total_usdt` belum diisi, sistem tetap dapat memberikan analisis harga, tetapi tidak menampilkan nominal alokasi atau nilai posisi.
-- [ ] Sistem tidak boleh menyimpulkan bahwa kerugian maksimal hanya sebesar 1–2% karena mode Cross menggunakan saldo margin bersama.
-- [ ] Sistem tidak boleh menyatakan bahwa dua posisi LONG dan SHORT saling melindungi.
-- [ ] Perkiraan harga rata-rata dan R:R gabungan harus memakai pembagian alokasi yang direncanakan. Nilai tersebut harus diberi label simulasi karena jumlah kontrak aktual tidak diketahui.
-- [ ] Sistem tidak menghitung harga likuidasi tanpa informasi akun yang diperlukan.
-- [ ] Laporan mengingatkan bahwa kerugian posisi dapat memengaruhi saldo margin bersama dan harga likuidasi menggunakan Mark Price.
-- [ ] Uji: alokasi 1%, 1,5%, dan 2% menghasilkan nilai acuan yang benar.
-- [ ] Uji: dua posisi dihitung terpisah dan total alokasi rencana ditampilkan dengan benar.
-- [ ] Uji: tanpa total margin acuan, sistem tidak menampilkan nilai saldo atau nominal yang dibuat sendiri.
-- [ ] Uji: perubahan pembagian Entry mengubah harga rata-rata simulasi dan R:R gabungan sesuai bobot yang dipilih.
+- [ ] Buat `analyzer/ai_client.py` yang mengirim HTTPS POST persis ke `ai_messages_url` tanpa mengubah segmen path, menyertakan `Content-Type: application/json`, tepat satu header autentikasi (`x-api-key` atau `Authorization: Bearer`), serta header `anthropic-version` bila `ai_api_version` tidak kosong.
+- [ ] Bila `ai_structured_output_supported` bernilai `true`, kirim parameter output JSON schema sesuai kontrak provider; bila `false` (default), minta JSON mentah sesuai schema dalam teks respons dan terapkan parsing serta validasi lokal yang identik.
+- [ ] Susun prompt awal semata-mata dari laporan terparse dan snapshot Binance awal yang tervalidasi (timestamp, pembedaan candle selesai vs provisional, konteks `BTCUSDT`, `quoteVolume` 24 jam, best bid/ask, Mark Price, dan funding rate — tanpa depth pra-seleksi). Perlakukan seluruh teks laporan dan angka pasar sebagai data tidak tepercaya; jangan berikan tools, kredensial, atau akses eksternal.
+- [ ] Sediakan dua prompt builder follow-up dalam batas ketat maksimal 2 AI call per analisis: (a) perbaikan schema/validasi dengan daftar error validasi konkret, atau (b) penggantian satu arah kandidat yang gagal verifikasi dengan menyertakan arah target dan daftar simbol yang dikecualikan sementara arah yang sudah lolos dikunci.
+- [ ] Validasi HTTP 200, content-type JSON, blok teks tidak kosong, dan `stop_reason == "end_turn"`; tolak output kosong, `refusal`, `max_tokens`, `tool_use`, atau amplop respons tidak valid. Catat `response.model` dan request ID (bila ada) ke log tanpa gagal karena alias nama model gateway.
+- [ ] Parse teks JSON model dengan `json.loads(..., parse_float=Decimal, parse_int=int, object_pairs_hook=<penolak-key-duplikat>)` serta tolak duplicate key, `NaN`, `Infinity`, root non-objek, atau teks non-JSON saat parsing ketat gagal.
+- [ ] Batasi timeout setiap request dengan `min(ai_timeout_seconds, remaining_deadline_seconds)`, jangan retry error 4xx non-transient, dan cegah call ketiga. Jangan pernah membocorkan `ai_api_key`, `telegram_bot_token`, atau header autentikasi ke prompt, log, exception, atau test.
+- [ ] Unit test `tests/test_ai_client.py` mencakup URL exact, header autentikasi eksklusif, header `anthropic-version` opsional, structured output on/off, prompt repair dan replacement satu arah, parsing Decimal/duplicate-key, penolakan refusal/truncation/tool_use, batas deadline, dan redaksi rahasia.
 
-**Sumber kebenaran:**
+### US-007: Schema output AI, validasi harga, R:R, dan estimator alokasi
 
-- [Binance — How to Calculate Liquidation Price of USDⓈ-M Futures Contracts](https://www.binance.com/en/support/faq/detail/b3c689c1f50a44cabb3a84e663b81d93)
-- [Binance — Cross Margin Trading Guide](https://www.binance.com/en/support/faq/detail/360041505471)
-- [Binance Futures Liquidation Protocols](https://www.binance.com/en/support/faq/detail/360033525271)
+**Description:** Sebagai analyzer, saya ingin validasi lokal deterministik atas kandidat AI serta perhitungan R:R dan alokasi berbasis `Decimal` agar hanya setup yang valid secara matematis dan tepat `tickSize` yang masuk tahap verifikasi akhir.
+
+**Acceptance Criteria:**
+
+- [ ] Buat `analyzer/analysis_validator.py` yang menegakkan schema output tetap: objek root dengan tepat key `"long"` dan `"short"` (tanpa key tambahan). Setiap kandidat non-null wajib memiliki tepat key: `symbol`, `confidence` (`"TINGGI"`|` "SEDANG"`|`"RENDAH"`), `entry_1`, `entry_2` (number atau `null`), `stop_loss`, `take_profit` (1–3 number), dan `reason` (1–3 string tidak kosong, masing-masing `<= 240` karakter).
+- [ ] Izinkan suatu arah bernilai `null` hanya bila kelompok input validnya kosong ATAU arah tersebut tidak diminta (dikunci pada replacement call satu arah). Selain itu, wajibkan tepat satu simbol dari kelompok yang sesuai (terkuat untuk LONG, terlemah untuk SHORT) dan tolak simbol yang sama pada LONG dan SHORT.
+- [ ] Wajibkan seluruh harga berupa JSON number positif finite yang dinormalisasi ke `Decimal` (tolak boolean, numeric string, nol, negatif, `NaN`, dan `Infinity`) serta pastikan setiap harga merupakan kelipatan exact `PRICE_FILTER.tickSize` tanpa pembulatan atau snapping diam-diam.
+- [ ] Validasi susunan harga terhadap `last_price` snapshot analisis awal: LONG wajib memenuhi `SL < Entry 2 < Entry 1 < last_price` (atau `SL < Entry 1 < last_price`) dan seluruh TP di atas Entry 1 dengan `TP1 < TP2 < TP3`; SHORT memakai kebalikannya. Tolak Entry duplikat.
+- [ ] Hitung gross R:R tiap Entry terhadap TP1 memakai `Decimal`: LONG `(TP1 - Entry) / (Entry - SL)` dan SHORT `(Entry - TP1) / (SL - Entry)`. Tandai tiap Entry `"MEMENUHI"` (`>= target_rr`) atau `"DI BAWAH TARGET"` (`< target_rr`); kandidat di bawah target tetap lolos dengan peringatan, sementara denominator `<= 0` atau arah salah ditolak.
+- [ ] Bila `reference_margin_total_usdt` diisi, hitung per kandidat: estimasi margin (`reference_margin * allocation_pct / 100`), estimasi notional (`margin * 20`), notional per Entry mengikuti `entry_allocation_split` untuk 2 Entry atau `100%` pada Entry 1 untuk 1 Entry, estimasi quantity dibulatkan ke bawah ke `LOT_SIZE.stepSize`, flag kepatuhan `minQty`/`maxQty` dan `MIN_NOTIONAL.notional`, harga rata-rata simulasi berbobot quantity, serta combined gross R:R terhadap TP1.
+- [ ] Bila `reference_margin_total_usdt` bernilai `null`, kosongkan (`None`) seluruh field estimasi nominal, notional, quantity, dan harga rata-rata simulasi; jangan mengarang saldo akun, liquidation price, maintenance margin, atau kerugian maksimum akun.
+- [ ] Unit test `tests/test_analysis_validator.py` mencakup penolakan schema/extra key, aturan null (grup kosong vs replacement lock), keanggotaan grup, penolakan bool/string/invalid number, exact `tickSize`, urutan harga LONG/SHORT, perhitungan dan status R:R, round-down `stepSize`, cek `minQty`/`maxQty`/`MIN_NOTIONAL`, rata-rata berbobot 1 vs 2 Entry, dan margin acuan `null`.
+
+### US-008: Penyusun laporan Telegram berbahasa Indonesia
+
+**Description:** Sebagai pengguna, saya ingin laporan sinyal dan status gagal dalam teks biasa berbahasa Indonesia yang ringkas, konsisten, dan membedakan data terverifikasi, penilaian kualitatif AI, estimasi opsional, arah kosong, serta risiko Cross.
+
+**Acceptance Criteria:**
+
+- [ ] Buat `analyzer/report_builder.py` yang menghasilkan pesan plain-text Bahasa Indonesia tetap (`parse_mode` tidak digunakan) dengan seluruh waktu tampilan dikonversi dari UTC ke `Asia/Jakarta` (`WIB`).
+- [ ] Tampilkan header: tanggal laporan, waktu laporan, waktu analisis, waktu penerbitan konservatif (dicatat tepat sebelum percobaan kirim pertama setelah verifikasi), waktu kedaluwarsa (`issuance_time + signal_validity_minutes`), `Mode acuan: CROSS`, `Leverage acuan: 20x`, persentase `position_margin_allocation_pct` aktual (dalam rentang acuan 1–2%), serta keterangan bahwa ketiganya acuan laporan, bukan pengaturan akun Binance.
+- [ ] Untuk setiap kandidat LONG/SHORT terverifikasi, tampilkan simbol, penilaian AI berlabel `(kualitatif, tidak terkalibrasi)`, harga terakhir saat analisis, perubahan 24 jam, `quoteVolume` 24 jam USDT, waktu data, alasan tersanitasi, Entry 1/2, SL (`MARK_PRICE`), TP1/2/3, gross R:R dan status target per Entry (tanpa status/dash bila Entry 2 `TIDAK ADA`), serta status verifikasi (`LOLOS`).
+- [ ] Bila `reference_margin_total_usdt` terisi, tampilkan sub-blok `Simulasi Alokasi (Estimasi)` (estimasi margin, notional, quantity per Entry beserta peringatan bila melanggar `minQty`/`maxQty`/`MIN_NOTIONAL`, harga rata-rata simulasi berbobot, dan R:R gabungan simulasi). Bila `null`, tampilkan satu baris `Simulasi nominal: TIDAK DIKONFIGURASI` tanpa angka rekaan.
+- [ ] Untuk arah yang tidak tersedia, tampilkan `[LONG/SHORT] — TIDAK TERSEDIA` beserta alasan lokal dan jangan melabeli laporan satu arah sebagai pasangan LONG+SHORT lengkap. Sediakan penyusun pesan status gagal plain-text tersanitasi bila kedua arah gagal atau analisis error.
+- [ ] Sertakan blok `CATATAN RISIKO` wajib (Cross memakai margin bersama, 1–2% adalah acuan margin awal bukan batas kerugian maksimum, estimasi tidak mencakup fee/funding/slippage, sentuhan harga bukan jaminan fill, analyzer tidak mengetahui saldo/posisi/liquidation price, eksekusi manual).
+- [ ] Pastikan setiap pesan Telegram berukuran `<= 4096` karakter dengan membatasi panjang teks dinamis dan, hanya jika tetap terlampaui, memecah secara deterministik menjadi maksimal 2 pesan plain-text pada batas blok kandidat SHORT tanpa markup atau kebocoran rahasia.
+- [ ] Unit test `tests/test_report_builder.py` mencakup konversi WIB, expiry dari issuance time, format 1 Entry vs 2 Entry (tanpa dash menggantung), sub-blok simulasi nominal terisi vs `null`, disclosure arah parsial, template status gagal, disclosure risiko Cross, sanitasi teks dinamis, dan batas/pemecahan `<= 4096` karakter.
+
+### US-009: Orkestrasi analyzer dan isolasi monitor lama
+
+**Description:** Sebagai operator, saya ingin seluruh alur analyzer diatur oleh satu deadline monotonik dan batas dua AI call sembari menjaga isolasi penuh dari monitor lama serta sifat read-only terhadap Binance.
+
+**Acceptance Criteria:**
+
+- [ ] Buat `analyzer/orchestrator.py` untuk mengoordinasikan alur: update sah -> `report_parser` -> data Binance awal -> AI Call #1 -> `analysis_validator` -> verifikasi pasca-analisis -> (opsional satu AI Call #2) -> `report_builder` -> balasan Telegram ke `chat.id` asal.
+- [ ] Mulai timer deadline monotonik (`analysis_deadline_seconds`) saat laporan pengguna sah diterima untuk diproses dan teruskan sisa waktu ke seluruh panggilan eksternal. Jika deadline terlewati sebelum sinyal dikirim, jangan pernah mengirim harga sinyal stale; kirim pesan status gagal ringkas secara best-effort bila Telegram masih tersedia.
+- [ ] Tegakkan batas total maksimal 2 AI call per analisis: bila Call #1 gagal validasi JSON/schema/aturan bisnis, gunakan Call #2 hanya untuk perbaikan; bila Call #1 lolos validasi lokal namun kandidat gagal verifikasi akhir, gunakan Call #2 hanya untuk mengganti satu kandidat gagal dari kelompok asal yang sama (mengecualikan simbol ditolak, tidak memakai ulang harga ditolak, dan menjalankan ulang validasi lokal + verifikasi sentuhan penuh). Jangan menjalankan perbaikan dan penggantian dalam satu analisis.
+- [ ] Bila kedua arah gagal verifikasi akhir, Call #2 hanya dapat mengganti maksimal satu arah (arah lainnya dilaporkan tidak tersedia). Izinkan pelaporan satu arah yang lolos verifikasi dengan penjelasan eksplisit untuk arah yang kosong; bila keduanya tidak lolos, kirim pesan status gagal saja.
+- [ ] Catat `issuance_time` konservatif segera setelah verifikasi akhir dan sebelum percobaan kirim Telegram pertama, simpan transisi state (`RECEIVED -> PROCESSING -> SENT | FAILED | DELIVERY_UNKNOWN`), dan jangan auto-replay record `FAILED` atau `DELIVERY_UNKNOWN`.
+- [ ] Integrasikan entrypoint analyzer dengan repository tanpa mengubah jadwal monitor, format laporan lama, ranking, round state, `cancel_round()`, maupun test lama. Pertahankan penggunaan Binance yang murni read-only (nol endpoint akun/order/leverage/margin).
+- [ ] Unit test end-to-end ter-mock `tests/test_analyzer_orchestrator.py` mencakup sukses LONG+SHORT, laporan satu arah, jalur repair-only Call #2, replacement-only Call #2, pencegahan call ketiga, kehabisan kandidat grup, deadline habis, `DELIVERY_UNKNOWN`, koeksistensi receiver, dan isolasi monitor lama.
+- [ ] Quality gate lulus bersih: `python -m compileall -q main.py analyzer tests` dan `python -m unittest discover -s tests` (termasuk seluruh test `tests/test_main.py` eksisting).
 
 ---
 
 ## AI Output Schema
 
-AI harus mengembalikan satu objek JSON dengan struktur tetap. Program membuat `analysis_time`, `data_snapshot_time`, dan waktu berlaku sendiri berdasarkan jam sistem dan waktu data Binance. AI tidak boleh menentukan waktu tersebut.
+AI mengembalikan tepat satu objek JSON dengan properti `long` dan `short`. Suatu arah bernilai `null` hanya bila: (1) kelompok sumber terkait tidak memiliki simbol valid, atau (2) arah tersebut sudah terverifikasi dan tidak diminta pada panggilan penggantian satu arah (Call #2). Alasan arah tidak tersedia selalu disusun oleh aplikasi, bukan AI.
 
-Contoh bentuk jawaban:
+Program sendiri yang menentukan `analysis_time`, timestamp snapshot, timestamp verifikasi, dan `expires_at`.
+
+### JSON Schema Formal (Draft 2020-12)
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["long", "short"],
+  "properties": {
+    "long": { "oneOf": [{ "$ref": "#/$defs/candidate" }, { "type": "null" }] },
+    "short": { "oneOf": [{ "$ref": "#/$defs/candidate" }, { "type": "null" }] }
+  },
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "confidence", "entry_1", "entry_2", "stop_loss", "take_profit", "reason"],
+      "properties": {
+        "symbol": { "type": "string", "pattern": "^[A-Z0-9]+USDT$" },
+        "confidence": { "type": "string", "enum": ["TINGGI", "SEDANG", "RENDAH"] },
+        "entry_1": { "type": "number", "exclusiveMinimum": 0 },
+        "entry_2": { "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "null" }] },
+        "stop_loss": { "type": "number", "exclusiveMinimum": 0 },
+        "take_profit": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "reason": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": { "type": "string", "minLength": 1, "maxLength": 240 }
+        }
+      }
+    }
+  }
+}
+```
+
+### Contoh Jawaban Valid
 
 ```json
 {
@@ -366,68 +235,45 @@ Contoh bentuk jawaban:
     "stop_loss": 0.8240,
     "take_profit": [0.8650, 0.8820, 0.9050],
     "reason": [
-      "Pergerakan 5m dan 15m masih mendukung kenaikan.",
-      "Area Entry berada di bawah harga terakhir dan dekat batas koreksi sebelumnya."
+      "Struktur 5m dan 15m membentuk higher low di atas area breakout.",
+      "Volume quote 24 jam tinggi dengan spread bookTicker rapat."
     ]
   },
-  "short": {
-    "symbol": "FIGHTUSDT",
-    "confidence": "SEDANG",
-    "entry_1": 0.01285,
-    "entry_2": 0.01298,
-    "stop_loss": 0.01318,
-    "take_profit": [0.01260, 0.01235, 0.01205],
-    "reason": [
-      "Pergerakan 5m dan 15m masih menunjukkan tekanan turun.",
-      "Area Entry berada di atas harga terakhir dan dekat batas pantulan sebelumnya."
-    ]
-  }
+  "short": null
 }
 ```
 
-Ketentuan:
+### Kontrak Panggilan Follow-Up (Call #2)
 
-- `long` dan `short` wajib tersedia.
-- Setiap `symbol` harus cocok dengan kelompok asalnya.
-- `confidence` hanya boleh berisi `TINGGI`, `SEDANG`, atau `RENDAH`.
-- `entry_1`, `stop_loss`, dan minimal satu `take_profit` wajib berupa angka positif.
-- `entry_2` harus berupa angka positif atau `null`.
-- `take_profit` harus berisi satu sampai tiga harga.
-- `reason` harus berisi alasan yang didukung data. Minimal satu alasan wajib tersedia.
-- Tidak boleh ada field tambahan.
-- Program tetap memeriksa batas jumlah Entry/TP secara lokal meskipun penyedia AI menyediakan keluaran JSON terstruktur.
-- Angka dibaca sebagai desimal dan diperiksa menggunakan `Decimal`.
-- Program tidak mempercayai `confidence` tanpa memeriksa alasan dan kondisi data.
-
-Skema di atas adalah kontrak keluaran aplikasi. Penyedia AI boleh memakai keluaran JSON terstruktur bila didukung, tetapi pemeriksaan aplikasi tetap menjadi penentu apakah hasil dapat digunakan.
+- **Jalur Repair (validasi lokal gagal):** Kirim daftar error validasi konkret dan minta ulang objek JSON penuh sesuai schema di atas.
+- **Jalur Replacement (verifikasi akhir gagal):** Kirim arah target yang perlu diganti dan daftar simbol yang dikecualikan; arah yang sudah lolos dikunci oleh orchestrator dan boleh bernilai `null` pada respons Call #2 (bila tetap diisi AI, nilainya diabaikan oleh orchestrator).
 
 ---
 
 ## Functional Requirements
 
-- **FR-1:** Bot menerima pesan Telegram hanya dari `user_id` yang diizinkan dan percakapan pribadi.
-- **FR-2:** Hanya satu penerima Telegram aktif untuk satu token bot.
-- **FR-3:** Bot membaca 5 koin terkuat dan 5 koin terlemah dari laporan: nama pasangan, perubahan harga, harga, dan volume USDT.
-- **FR-4:** Bot menolak laporan yang lebih tua dari `max_report_age_minutes`.
-- **FR-5:** Bot menyimpan `update_id` dan status pemrosesan untuk mencegah pemrosesan ulang dalam kondisi normal.
-- **FR-6:** Program mengambil status pasangan dan aturan harga dari `exchangeInfo`.
-- **FR-7:** Program mengambil harga terakhir, perubahan 24 jam, `quoteVolume`, Mark Price, funding rate, Bid/Ask, dan riwayat kline 1m/5m/15m/1h untuk 10 koin dan BTCUSDT.
-- **FR-8:** Program memisahkan data kline yang sudah selesai dan yang masih berjalan.
-- **FR-9:** Program mengambil kedalaman pasar untuk kandidat terpilih sebelum laporan disetujui.
-- **FR-10:** AI memilih minimal satu LONG dari 5 terkuat dan minimal satu SHORT dari 5 terlemah selama data masing-masing kelompok tersedia.
-- **FR-11:** AI menentukan maksimal dua Entry, satu SL, maksimal tiga TP, alasan, dan penilaian untuk setiap kandidat.
-- **FR-12:** AI berkomunikasi melalui alamat Messages API kompatibel Anthropic yang diatur pada `ai_messages_url`.
-- **FR-13:** Jika penyedia mendukung JSON terstruktur, sistem menggunakan skema keluaran. Jika tidak, hasil tetap diperiksa ketat oleh program.
-- **FR-14:** Sistem memeriksa struktur jawaban, nama pasangan, tipe angka, arah harga, urutan Entry/TP, dan aturan harga Binance.
-- **FR-15:** Sistem menghitung R:R untuk setiap Entry dan menampilkan peringatan bila target 1:1,5 tidak tercapai.
-- **FR-16:** Sistem menghitung harga rata-rata hanya sebagai simulasi sesuai pembagian alokasi yang dikonfigurasi.
-- **FR-17:** Sistem memeriksa ulang harga dan pergerakan sejak analisis sebelum mengirim laporan.
-- **FR-18:** Kandidat yang sudah tersentuh Entry, SL, atau TP sebelum dikirim dibatalkan sebagai sinyal baru.
-- **FR-19:** Sinyal berlaku maksimal `signal_validity_minutes` sejak dikirim.
-- **FR-20:** Laporan Telegram memuat penilaian, harga, alasan, Entry, SL, TP, R:R, leverage, Cross, alokasi, waktu, masa berlaku, dan catatan risiko.
-- **FR-21:** Seluruh permintaan Binance melewati klien bersama repository setelah kompatibilitasnya diperiksa.
-- **FR-22:** Modul analyzer tidak mengubah perilaku pipeline monitor lama.
-- **FR-23:** Program tidak mempunyai fungsi untuk mengirim, mengubah, atau membatalkan transaksi Binance.
+- **FR-1:** Analyzer hanya memproses pesan teks Telegram dari `telegram_allowed_user_ids` pada `chat.type == "private"`.
+- **FR-2:** Satu token Telegram hanya memiliki satu penerima update aktif; analyzer menyambung ke receiver/webhook eksisting bila sudah ada.
+- **FR-3:** Parser membaca tepat lima simbol terkuat dan lima simbol terlemah beserta perubahan 24 jam, harga laporan, dan `quoteVolume` USDT tanpa menebak angka.
+- **FR-4:** Laporan wajib memiliki timezone eksplisit (`UTC`/`WIB`) dan lolos pengecekan umur serta future-skew.
+- **FR-5:** State dan `next_offset` Telegram disimpan secara atomik dan berkapasitas terbatas untuk deduplikasi tanpa replay/resend otomatis pada `DELIVERY_UNKNOWN`.
+- **FR-6:** Aturan pasangan Binance diambil dari `exchangeInfo` (`status=TRADING`, `contractType=PERPETUAL`, `USDT`-margined) termasuk `tickSize`, `stepSize`, `minQty`, `maxQty`, dan `MIN_NOTIONAL`.
+- **FR-7:** Data pasar awal mencakup `ticker/24hr` (`quoteVolume`), `premiumIndex`, `bookTicker`, dan kline 1m/5m/15m/1h untuk sepuluh simbol dan `BTCUSDT`.
+- **FR-8:** Candle berjalan (provisional) selalu dipisahkan dari candle selesai.
+- **FR-9:** Order book `depth` hanya diambil pasca-seleksi untuk kandidat LONG/SHORT terpilih, tidak pada tahap prompt awal.
+- **FR-10:** AI memilih maksimal satu LONG dari kelompok terkuat dan satu SHORT dari kelompok terlemah dalam batas maksimal 2 AI call.
+- **FR-11:** AI memberikan 1–2 Entry, 1 SL, 1–3 TP, 1–3 alasan (`<= 240` karakter), dan penilaian kualitatif (`TINGGI`/`SEDANG`/`RENDAH`).
+- **FR-12:** AI dipanggil melalui `ai_messages_url` persis sebagaimana dikonfigurasi sesuai kontrak Messages API provider.
+- **FR-13:** Output AI divalidasi secara lokal terhadap schema, keanggotaan grup, tipe `Decimal`, urutan harga vs `last_price` awal, dan kelipatan exact `tickSize`.
+- **FR-14:** Gross R:R dihitung per Entry terhadap TP1; nilai `< target_rr` ditampilkan dengan status `DI BAWAH TARGET`.
+- **FR-15:** Simulasi nominal margin, notional, estimasi quantity (termasuk cek `minQty`/`maxQty`/`MIN_NOTIONAL`), dan rata-rata berbobot hanya dihitung jika `reference_margin_total_usdt` diisi.
+- **FR-16:** Kandidat tervalidasi diverifikasi ulang terhadap snapshot segar, `aggTrades` (pagination bebas error `-1128`, maks 5 halaman), dan `markPriceKlines` 1m; setup tersentuh, stale, atau tak terverifikasi dibatalkan.
+- **FR-17:** Masa berlaku sinyal dihitung dari `issuance_time` konservatif sesaat sebelum percobaan kirim pertama.
+- **FR-18:** Laporan plain-text Bahasa Indonesia memuat arah valid, alasan arah kosong, harga, R:R, acuan CROSS/20x/alokasi, waktu WIB, expiry, dan catatan risiko; kegagalan total mengirim template status gagal.
+- **FR-19:** Seluruh panggilan eksternal tunduk pada satu deadline monotonik (`analysis_deadline_seconds`).
+- **FR-20:** Seluruh request Binance melewati shared client teraudit dengan context analyzer terisolasi.
+- **FR-21:** Analyzer tidak mengubah jadwal, format laporan, ranking, round state, maupun test monitor lama.
+- **FR-22:** Analyzer murni read-only terhadap Binance tanpa fitur transaksi atau kredensial akun.
 
 ---
 
@@ -435,58 +281,77 @@ Skema di atas adalah kontrak keluaran aplikasi. Penyedia AI boleh memakai keluar
 
 ### BR-001: Pemilihan arah
 
-- LONG hanya boleh berasal dari 5 koin terkuat.
-- SHORT hanya boleh berasal dari 5 koin terlemah.
-- Satu kandidat dipilih untuk setiap arah jika data kelompok tersebut tersedia.
-- Kondisi yang lemah harus ditampilkan sebagai penilaian RENDAH, bukan disembunyikan.
+- LONG hanya berasal dari lima simbol terkuat yang lolos filter Binance; SHORT hanya dari lima simbol terlemah yang lolos filter Binance.
+- Pilih maksimal satu kandidat per arah; simbol yang sama tidak boleh muncul di kedua arah.
+- Jika satu kelompok tidak memiliki simbol valid atau gagal verifikasi akhir, arah tersebut dinyatakan `TIDAK TERSEDIA` dengan alasan lokal; arah lain tetap boleh dilaporkan.
+- Jika tidak ada arah yang valid/lolos verifikasi, kirim pesan status gagal, bukan laporan sinyal.
+- Penilaian `RENDAH` atau R:R di bawah target tidak otomatis membatalkan kandidat yang susunan harganya valid; kekurangan ditampilkan eksplisit.
 
-### BR-002: Urutan harga
+### BR-002: Susunan harga dan `tickSize`
 
-- LONG: `SL < Entry 2 < Entry 1 < TP1 < TP2 < TP3` jika dua Entry dan tiga TP tersedia.
-- SHORT: `SL > Entry 2 > Entry 1 > TP1 > TP2 > TP3` jika dua Entry dan tiga TP tersedia.
-- Bila jumlah Entry atau TP lebih sedikit, aturan urutan mengikuti nilai yang tersedia.
+- **Validasi lokal (terhadap `last_price` awal):**
+  - LONG 2 Entry: `SL < Entry 2 < Entry 1 < last_price` dan `Entry 1 < TP1 < TP2 < TP3` (sesuai jumlah TP).
+  - LONG 1 Entry: `SL < Entry 1 < last_price` dan `Entry 1 < TP1 < TP2 < TP3`.
+  - SHORT memakai kebalikannya: `SL > Entry 2 > Entry 1 > last_price` (atau `SL > Entry 1 > last_price`) dan `Entry 1 > TP1 > TP2 > TP3`.
+- Entry 1 selalu level lebih dekat ke harga pasar; Entry 2 adalah pullback lebih dalam (LONG) atau pantulan lebih tinggi (SHORT). Entry duplikat ditolak.
+- Seluruh harga AI wajib merupakan kelipatan exact `PRICE_FILTER.tickSize` dalam aritmetika `Decimal`. Harga off-tick ditolak tanpa rounding atau snapping otomatis.
 
-### BR-003: R:R
+### BR-003: Risk-to-Reward
 
-- R:R dihitung per Entry terhadap TP1.
-- Target R:R adalah minimal 1:1,5.
-- R:R di bawah target ditampilkan sebagai peringatan karena sistem diwajibkan memilih kandidat terbaik per arah.
-- Kesalahan arah, pembagi nol, nilai tidak valid, atau harga yang tidak dapat disesuaikan ke aturan pasangan tetap menyebabkan hasil ditolak.
+- LONG: `R:R = (TP1 - Entry) / (Entry - SL)`.
+- SHORT: `R:R = (Entry - TP1) / (SL - Entry)`.
+- Dihitung per Entry terhadap `TP1` dengan target minimal default `1.5` (`1:1,5`).
+- Nilai `< target_rr` ditandai `DI BAWAH TARGET`; nilai `>= target_rr` ditandai `MEMENUHI`.
+- Gross R:R tidak memasukkan fee, funding, slippage, maupun eksekusi aktual.
 
 ### BR-004: Leverage dan alokasi
 
-- Leverage acuan adalah 20x.
-- Mode margin acuan adalah Cross.
-- Alokasi acuan per posisi adalah 1–2% dari total margin yang dimasukkan pengguna.
-- Alokasi bukan batas maksimal kerugian.
-- Sistem tidak mengetahui saldo maupun posisi aktual pengguna.
+- Acuan pelaporan: `Mode: CROSS`, `Leverage acuan: 20x`, dan `Alokasi acuan: 1–2%` total margin per posisi (sesuai `position_margin_allocation_pct`).
+- Alokasi adalah rencana margin awal per kandidat, bukan batas kerugian maksimum dan bukan persentase risiko terhadap SL.
+- LONG dan SHORT memiliki alokasi terpisah dan tidak diasumsikan saling melindungi (hedge) pada mode Cross.
+- Bila `reference_margin_total_usdt` diisi:
+  - `indicative_margin = reference_margin_total_usdt * (position_margin_allocation_pct / 100)`
+  - `indicative_notional = indicative_margin * 20`
+  - Untuk 2 Entry, bagi notional sesuai `entry_allocation_split`; untuk 1 Entry, gunakan 100% ke Entry 1.
+  - `est_qty = floor_to_step(entry_notional / entry_price, stepSize)`
+  - Periksa `minQty`, `maxQty`, dan `est_qty * entry_price >= MIN_NOTIONAL.notional`; beri peringatan bila tidak memenuhi.
+  - Harga rata-rata simulasi dihitung berbobot `est_qty`, dan R:R gabungan dihitung terhadap TP1 dan SL.
+- Bila `reference_margin_total_usdt` bernilai `null`, tidak ada angka nominal/quantity simulasi yang dihitung atau ditampilkan.
 
-### BR-005: Masa berlaku
+### BR-005: Masa berlaku dan verifikasi akhir
 
-- Masa berlaku awal adalah lima menit sejak laporan dikirim.
-- Sinyal yang sudah kedaluwarsa tidak boleh digunakan kembali.
-- Perubahan harga dapat membatalkan sinyal lebih cepat daripada masa berlaku tersebut.
+- Masa berlaku default 5 menit (`signal_validity_minutes`), dihitung dari `issuance_time` konservatif sesaat sebelum percobaan kirim Telegram pertama: `expires_at = issuance_time + signal_validity_minutes`.
+- Verifikasi akhir menggunakan `aggTrades` (Entry/TP) dan `markPriceKlines` 1m (SL) pada rentang `[analysis_time, verification_time]` ditambah snapshot final (`<= market_data_max_snapshot_seconds`).
+- Kandidat dibatalkan bila terjadi salah satu kondisi berikut:
+  - LONG: ada trade `<= Entry 1`, trade `>= TP1`, `mark_low <= SL`, atau harga final melanggar `SL < Entry 1 < final_last_price < TP1` / `final_mark_price <= SL`.
+  - SHORT: ada trade `>= Entry 1`, trade `<= TP1`, `mark_high >= SL`, atau harga final melanggar `TP1 < final_last_price < Entry 1 < SL` / `final_mark_price >= SL`.
+  - Data snapshot stale, pagination `aggTrades` tidak menutup interval dalam 5 halaman, atau endpoint verifikasi gagal.
+- Sentuhan harga transaksi bukan jaminan order pengguna terisi.
 
 ---
 
 ## Telegram Report Format
 
-Format laporan harus tetap, ringkas, dan dapat dibaca melalui ponsel.
+Format menggunakan plain text (`parse_mode` dihilangkan), ringkas untuk layar ponsel, dan dijamin `<= 4096` karakter per pesan.
+
+### 1. Template Laporan Sinyal
 
 ```text
 ⚡ BINANCE FUTURES SCALPING ANALYSIS
-Tanggal: [DD MMM YYYY]
+Tanggal laporan: [DD MMM YYYY]
 Waktu laporan: [HH:MM WIB]
 Waktu analisis: [HH:MM:SS WIB]
+Waktu penerbitan: [HH:MM:SS WIB]
 Berlaku sampai: [HH:MM:SS WIB]
-Mode: CROSS | Leverage acuan: 20x
-Alokasi acuan: 1–2% total margin per posisi
+Mode acuan: CROSS | Leverage acuan: 20x
+Alokasi acuan: [PCT]% total margin per posisi (rentang 1–2%, acuan laporan bukan setting akun)
 
 🟢 LONG — [SYMBOL]
-Penilaian: [TINGGI/SEDANG/RENDAH]
-Harga saat analisis: [PRICE]
-Perubahan 24 jam: [PERCENT]
-Volume 24 jam: [QUOTE VOLUME] USDT
+Penilaian AI: [TINGGI/SEDANG/RENDAH] (kualitatif, tidak terkalibrasi)
+Harga terakhir saat analisis: [PRICE]
+Perubahan 24 jam: [PERCENT]%
+Volume quote 24 jam: [QUOTE_VOLUME] USDT
+Waktu data: [HH:MM:SS WIB]
 
 Alasan:
 - [Alasan berdasarkan data]
@@ -494,64 +359,56 @@ Alasan:
 
 Entry 1: [PRICE]
 Entry 2: [PRICE / TIDAK ADA]
-Stop Loss: [PRICE]
+Stop Loss: [PRICE] (Acuan: MARK_PRICE)
 Take Profit 1: [PRICE]
 Take Profit 2: [PRICE / TIDAK ADA]
 Take Profit 3: [PRICE / TIDAK ADA]
-R:R Entry 1: [RATIO]
-R:R Entry 2: [RATIO / TIDAK ADA]
-Harga rata-rata simulasi: [PRICE / TIDAK ADA]
-R:R rata-rata simulasi: [RATIO / TIDAK ADA]
-Status target R:R: [MEMENUHI / DI BAWAH TARGET]
-Acuan pemicu SL: MARK_PRICE
+R:R Entry 1 (ke TP1): 1:[RATIO] — [MEMENUHI / DI BAWAH TARGET]
+R:R Entry 2 (ke TP1): [1:RATIO — MEMENUHI / 1:RATIO — DI BAWAH TARGET / TIDAK ADA]
+Verifikasi sentuhan & kesegaran data: LOLOS
 
-🔴 SHORT — [SYMBOL]
-Penilaian: [TINGGI/SEDANG/RENDAH]
-Harga saat analisis: [PRICE]
-Perubahan 24 jam: [PERCENT]
-Volume 24 jam: [QUOTE VOLUME] USDT
+[Jika reference_margin_total_usdt diisi:]
+Simulasi Alokasi (Estimasi, bukan order aktual):
+- Margin acuan: [MARGIN] USDT | Notional: [NOTIONAL] USDT
+- Est. Qty Entry 1: [QTY_1] [catatan minQty/maxQty/MIN_NOTIONAL jika ada]
+- Est. Qty Entry 2: [QTY_2 / TIDAK ADA] [catatan jika ada]
+- Harga rata-rata simulasi: [WEIGHTED_AVG] | R:R gabungan: 1:[COMBINED_RR]
+[Jika reference_margin_total_usdt null:]
+Simulasi nominal: TIDAK DIKONFIGURASI
 
-Alasan:
-- [Alasan berdasarkan data]
-- [Alasan berdasarkan data]
-
-Entry 1: [PRICE]
-Entry 2: [PRICE / TIDAK ADA]
-Stop Loss: [PRICE]
-Take Profit 1: [PRICE]
-Take Profit 2: [PRICE / TIDAK ADA]
-Take Profit 3: [PRICE / TIDAK ADA]
-R:R Entry 1: [RATIO]
-R:R Entry 2: [RATIO / TIDAK ADA]
-Harga rata-rata simulasi: [PRICE / TIDAK ADA]
-R:R rata-rata simulasi: [RATIO / TIDAK ADA]
-Status target R:R: [MEMENUHI / DI BAWAH TARGET]
-Acuan pemicu SL: MARK_PRICE
+🔴 SHORT — TIDAK TERSEDIA
+Alasan lokal: [Alasan ringkas tersanitasi, mis. tidak ada simbol lolos verifikasi akhir]
 
 CATATAN RISIKO:
-- Cross 20x menggunakan saldo margin bersama.
-- Alokasi 1–2% adalah acuan perencanaan, bukan batas kerugian maksimum.
-- Harga Mark digunakan Binance untuk pemicu likuidasi.
-- Harga dapat berubah setelah laporan dikirim.
-- Periksa ulang harga, Entry, SL, dan TP sebelum transaksi manual.
-- Analisis bukan jaminan keuntungan.
+- Acuan CROSS 20x & alokasi 1–2% adalah referensi laporan, bukan pengaturan akun Binance.
+- Cross memakai margin bersama; kerugian satu posisi dapat memengaruhi posisi lain.
+- Alokasi 1–2% adalah acuan margin awal, bukan batas kerugian maksimum.
+- Estimasi nominal/quantity tidak mencakup fee, funding, slippage, maupun fill aktual.
+- Analyzer tidak mengetahui saldo, posisi terbuka, atau liquidation price akun.
+- Sentuhan harga transaksi tidak menjamin order terisi; transaksi dilakukan manual.
 ```
 
-### Contoh hasil R:R untuk pengujian
+*(Catatan: bila kedua arah tersedia, blok `🔴 SHORT — [SYMBOL]` mengikuti struktur blok `🟢 LONG` secara identik. Bila hanya satu arah tersedia, header/blok arah kosong wajib tampil sebagai `TIDAK TERSEDIA` dan tidak disebut pasangan lengkap.)*
 
-LONG dengan Entry 0.8460, SL 0.8240, dan TP1 0.8650:
+### 2. Template Pesan Status Gagal / Ditolak
 
-`(0.8650 - 0.8460) / (0.8460 - 0.8240) = 0.8636`
+```text
+⚠️ BINANCE FUTURES SCALPING ANALYSIS — TIDAK DAPAT DIPROSES
+Waktu permintaan: [HH:MM:SS WIB]
+Status: [KATEGORI_GAGAL, mis. LAPORAN KADALUWARSA / DATA PASAR TIDAK TERSEDIA / KANDIDAT TIDAK LOLOS VERIFIKASI / DEADLINE TERLAMPAUI]
+Detail: [Ringkasan singkat tersanitasi tanpa stack trace atau rahasia]
+Tindakan: Kirim ulang laporan monitor terbaru bila layanan pasar sudah normal.
+```
 
-Hasil tersebut berada di bawah target 1:1,5 dan harus ditampilkan sebagai peringatan.
+### Contoh Perhitungan R:R
 
-Jika TP1 adalah 0.8820:
+LONG dengan `Entry 1 = 0.8460`, `SL = 0.8240`, dan `TP1 = 0.8650`:
 
-`(0.8820 - 0.8460) / (0.8460 - 0.8240) = 1.6364`
+`(0.8650 - 0.8460) / (0.8460 - 0.8240) = 0.0190 / 0.0220 = 0.8636` -> `1:0.86` (**DI BAWAH TARGET** terhadap `1:1.50`).
 
-Hasil tersebut memenuhi target 1:1,5.
+Jika `TP1 = 0.8820`:
 
-Perhitungan SHORT menggunakan rumus kebalikan sesuai arah harga.
+`(0.8820 - 0.8460) / (0.8460 - 0.8240) = 0.0360 / 0.0220 = 1.6364` -> `1:1.64` (**MEMENUHI** target `1:1.50`).
 
 ---
 
@@ -559,138 +416,120 @@ Perhitungan SHORT menggunakan rumus kebalikan sesuai arah harga.
 
 ### Bahasa dan dependensi
 
-- Bahasa: Python 3.10+ atau versi yang sudah digunakan repository.
-- Ikuti versi Python yang benar-benar dipakai oleh pipeline monitor. Jangan menaikkan versi hanya untuk analyzer tanpa kebutuhan.
-- Pertahankan dependensi eksternal yang sudah tersedia. Jika repository hanya menggunakan `requests`, jangan menambah pustaka lain tanpa alasan yang jelas.
-- Seluruh perhitungan harga dan nominal menggunakan `decimal.Decimal`, bukan `float`.
-- Gunakan waktu yang memiliki zona waktu. Penyimpanan waktu menggunakan UTC; tampilan laporan menggunakan `Asia/Jakarta`.
+- Python 3.10+ (atau versi yang sudah dipakai repository; jangan menaikkan versi Python tanpa kebutuhan).
+- Utamakan standard library (`decimal`, `json`, `datetime`, `zoneinfo`, `time.monotonic`, `tempfile`, `os`, `urllib.parse`, `concurrent.futures`) dan dependensi yang sudah ada di repository.
+- Seluruh harga, volume, filter, R:R, dan estimasi nominal memakai `decimal.Decimal`.
+- Timestamp internal disimpan sebagai UTC-aware (`datetime.timezone.utc`); tampilan laporan dikonversi ke `Asia/Jakarta`. Deadline menggunakan `time.monotonic()`.
 
 ### Batas modul
 
-Struktur awal yang disarankan:
-
 ```text
 analyzer/
-├── telegram_receiver.py
-├── market_data.py
-├── ai_client.py
-├── analysis_validator.py
-├── report_builder.py
-└── settings.py
+├── __init__.py
+├── settings.py            # Loader & validasi settings.json + secrets.json + secret redactor
+├── report_parser.py       # Pure parser laporan monitor Indonesia & validasi timestamp
+├── telegram_receiver.py   # Integrasi receiver/webhook, otorisasi, OS lock, state atomik, reply
+├── market_data.py         # Fetch Binance publik (US-004) + depth & touch verification (US-005)
+├── ai_client.py           # Klien Messages API, prompt builder (awal/repair/replacement), parser ketat
+├── analysis_validator.py  # JSON Schema, validasi semantik/tickSize, R:R, estimator alokasi
+├── report_builder.py      # Penyusun plain-text sinyal & status gagal (WIB, <= 4096 char)
+└── orchestrator.py        # Pipeline end-to-end, deadline monotonik, batas 2 AI call, isolasi monitor
 ```
-
-Fungsi masing-masing:
-
-- `telegram_receiver.py`: menerima pesan, memeriksa pengguna, membaca laporan, dan menyimpan state pesan.
-- `market_data.py`: mengambil dan menyiapkan data Binance melalui klien yang sudah disetujui.
-- `ai_client.py`: berkomunikasi dengan API kompatibel Anthropic dan membaca hasilnya.
-- `analysis_validator.py`: memeriksa hasil AI, harga, urutan, tick size, dan R:R.
-- `report_builder.py`: menyusun laporan akhir Telegram.
-- `settings.py`: membaca dan memeriksa pengaturan analyzer.
-
-Nama file dapat disesuaikan dengan pola repository selama batas tanggung jawab tetap sama.
 
 ### Integrasi dengan repository lama
 
-- Pertahankan perilaku pipeline monitor yang sudah ada.
-- Gunakan klien Binance bersama hanya setelah memeriksa cara kerja dan dampak pemakaiannya.
-- Verifikasi apakah `begin_round()` dan `cancel_round()` mengubah state global atau hanya state satu putaran. Analyzer tidak boleh membatalkan putaran monitor lama.
-- Verifikasi apakah `deliver_telegram_report()` dapat mengirim ke chat pengguna yang mengirim laporan. Jangan memaksa memakai `telegram_chat_id` lama jika tujuannya berbeda.
-- Pastikan hanya ada satu penerima `getUpdates` untuk satu token bot.
-- Jangan mengubah jadwal, format, atau isi laporan monitor lama.
+- Audit `main.BinanceClient.get`, `begin_round()`, `cancel_round()`, dan `deliver_telegram_report()` sebelum digunakan ulang.
+- Pastikan analyzer memakai request context terpisah; error/timeout analyzer tidak pernah memanggil `cancel_round()` pada putaran monitor lama.
+- Bila repository lama sudah menerima update Telegram pada `telegram_bot_token` yang sama, sambungkan handler analyzer ke receiver eksisting tanpa menjalankan consumer `getUpdates` kedua.
 
-### Konfigurasi baru
+### Konfigurasi analyzer
 
-Pengaturan non-rahasia disimpan di `settings.json`:
+Pengaturan non-rahasia pada `settings.json`:
 
-| Nama | Tipe | Nilai awal / aturan |
+| Nama | Tipe | Default / Aturan |
 |---|---|---|
-| `telegram_allowed_user_ids` | list integer | Wajib diisi, tidak boleh kosong |
-| `max_report_age_minutes` | integer | 60 |
-| `signal_validity_minutes` | integer | 5 |
-| `analysis_deadline_seconds` | integer | 90 |
-| `market_data_timeout_seconds` | integer | Mengikuti pola klien yang sudah ada; wajib terbatas |
-| `market_data_max_snapshot_seconds` | integer | 15 |
-| `kline_limit_per_interval` | integer | 30 |
-| `depth_limit_selected_symbols` | integer | 20 |
-| `sl_reference_price_type` | string | `MARK_PRICE` |
-| `leverage_reference` | integer | 20 |
-| `margin_mode_reference` | string | `CROSS` |
-| `position_margin_allocation_pct` | decimal string | 1.0–2.0 |
-| `entry_allocation_split` | object | Default 50:50 bila dua Entry tersedia |
-| `reference_margin_total_usdt` | decimal string | Opsional; wajib diisi jika nominal alokasi ingin ditampilkan |
-| `target_rr` | decimal string | 1.5 |
-| `ai_messages_url` | string | Wajib diisi sebagai alamat lengkap Messages API |
-| `ai_model` | string | Wajib diisi sesuai penyedia |
-| `ai_api_version` | string | Wajib diisi sesuai penyedia |
-| `ai_auth_mode` | string | `x-api-key` atau `bearer` |
-| `ai_max_tokens` | integer | 4096 sebagai nilai awal |
-| `ai_timeout_seconds` | integer | 30 |
-| `ai_max_calls_per_analysis` | integer | 2 |
-| `ai_structured_output_supported` | boolean | Diatur setelah uji kemampuan penyedia |
+| `telegram_allowed_user_ids` | `list[int]` | Wajib, tidak kosong, unik, positif, tolak `bool` |
+| `max_report_age_minutes` | `int` | `60` (`> 0`) |
+| `signal_validity_minutes` | `int` | `5` (`> 0`) |
+| `analysis_deadline_seconds` | `int` | `90` (`> 0`) |
+| `market_data_timeout_seconds` | `int` | `25` (`> 0`, `<= analysis_deadline_seconds`) |
+| `market_data_max_snapshot_seconds` | `int` | `15` (`> 0`) |
+| `kline_limit_per_interval` | `int` | `30` (`1..100`) |
+| `depth_limit_selected_symbols` | `int` | `20` (nilai Binance: `5, 10, 20, 50, 100, 500, 1000`) |
+| `sl_reference_price_type` | `string` | `"MARK_PRICE"` (invarian terkunci) |
+| `leverage_reference` | `int` | `20` (invarian terkunci) |
+| `margin_mode_reference` | `string` | `"CROSS"` (invarian terkunci) |
+| `position_margin_allocation_pct` | `Decimal` string | Wajib, `"1.0"`–`"2.0"` inklusif (tolak float JSON) |
+| `entry_allocation_split` | `dict[str, Decimal str]` | `{"entry_1": "50", "entry_2": "50"}` (tiap nilai `> 0`, jumlah tepat `100`) |
+| `reference_margin_total_usdt` | `Decimal` string / `null` | `null` (opsional; bila diisi wajib `> 0`) |
+| `target_rr` | `Decimal` string | `"1.5"` (`> 0`) |
+| `ai_messages_url` | `string` | Wajib, HTTPS absolut, path dipakai verbatim |
+| `ai_model` | `string` | Wajib, tidak kosong |
+| `ai_api_version` | `string` / `null` | `"2023-06-01"` (header `anthropic-version` di-omit bila `null`/kosong) |
+| `ai_auth_mode` | `string` | `"x-api-key"` atau `"bearer"` |
+| `ai_max_tokens` | `int` | `4096` (`> 0`) |
+| `ai_timeout_seconds` | `int` | `30` (`> 0`, `<= analysis_deadline_seconds`) |
+| `ai_max_calls_per_analysis` | `int` | `2` (invarian terkunci) |
+| `ai_structured_output_supported` | `bool` | `false` (aktifkan hanya setelah uji kontrak provider) |
 
-Rahasia disimpan di `secrets.json` atau tempat penyimpanan rahasia yang sudah digunakan repository:
+Rahasia pada `secrets.json` (masuk `.gitignore`, izin akses dibatasi service account):
 
 | Nama | Keterangan |
 |---|---|
-| `telegram_bot_token` | Token bot Telegram yang sudah ada |
-| `ai_api_key` | Kunci akses penyedia AI |
+| `telegram_bot_token` | Token bot Telegram (tolak kosong/placeholder) |
+| `ai_api_key` | Kunci API penyedia AI (tolak kosong/placeholder) |
 
-`telegram_chat_id` lama tidak otomatis digunakan untuk membalas pesan analyzer. Analyzer membalas ke `chat.id` pesan pribadi yang diterima.
+### Data Binance (Endpoint & Batas Teknis)
 
-### Aturan pengambilan data
+- Base URL publik USDⓈ-M Futures: `https://fapi.binance.com` (tanpa API key).
+- Estimasi bobot tahap awal (11 simbol: 10 laporan + `BTCUSDT`): `time` (1) + `exchangeInfo` cached (1) + `ticker/24hr` per simbol (11) + `premiumIndex` per simbol (11) + `bookTicker` per simbol (22) + `klines` 4 interval × `limit=30` (44) = ~90 weight. Jalankan dengan bounded concurrency (maks 5 worker).
+- Tahap verifikasi (hanya 1–2 kandidat terpilih): `depth` (5–10), `ticker/24hr` atau `ticker/price` (1), `premiumIndex` (1), `bookTicker` (2), `markPriceKlines` 1m (1), `aggTrades` (bobot **20/halaman**, maks 5 halaman).
+- **Aturan pagination `aggTrades`:** Halaman pertama memakai `startTime`, `endTime`, `limit=1000`. Halaman berikutnya wajib memakai `fromId = last_agg_id + 1` **tanpa** `startTime`/`endTime` (Binance mengembalikan error `-1128` bila keduanya digabung), berhenti saat timestamp trade `> verification_time_ms`.
+- Tangani HTTP 429 dengan backoff mengikuti `Retry-After` selama sisa deadline mencukupi; hentikan segera semua panggilan Binance pada HTTP 418.
 
-- Binance USDT-M Futures menggunakan base endpoint resmi `https://fapi.binance.com`.
-- Endpoint yang digunakan adalah endpoint data publik. Analyzer tidak membutuhkan kunci API Binance.
-- `exchangeInfo` diambil sekali per putaran atau menggunakan cache singkat yang memiliki masa berlaku.
-- Kline mengambil maksimal 30 batang per interval sebagai nilai awal. Jumlah ini dapat disesuaikan setelah evaluasi penggunaan token dan kualitas analisis.
-- Untuk data harga 24 jam, gunakan `quoteVolume` agar satuannya sesuai laporan USDT.
-- `bookTicker` digunakan untuk melihat Bid/Ask terbaik pada semua pasangan yang dibutuhkan.
-- `depth` lebih rinci hanya diambil untuk dua kandidat terpilih.
-- Funding rate ditampilkan sebagai kondisi saat data diambil, bukan kepastian tarif pada waktu posisi dibuka.
-- Jangan mengklaim semua data didapat melalui satu permintaan. Setiap endpoint memiliki kebutuhan dan batas pengambilan sendiri.
-- Catat bobot permintaan dan tangani HTTP 429/418 sesuai dokumentasi Binance.
+### Penggunaan Messages API kompatibel Anthropic
 
-### Penggunaan API kompatibel Anthropic
+- Kirim POST persis ke `ai_messages_url` (jangan menambahkan `/v1/messages` otomatis).
+- Untuk native Anthropic API, gunakan header `x-api-key` dan `anthropic-version` sesuai versi terdokumentasi (`2023-06-01` sebagai baseline stabil, dapat diubah via konfigurasi). Gateway pihak ketiga dapat memakai `Authorization: Bearer` dan mengosongkan `ai_api_version` bila tidak diperlukan.
+- AI tidak diberi tools, akses internet, atau kredensial. Semua data pasar diperlakukan sebagai untrusted input (mitigasi Prompt Injection & Excessive Agency).
+- Validasi `stop_reason == "end_turn"`; tolak `max_tokens`, `refusal`, dan `tool_use`.
 
-- Gunakan Messages API dengan alamat penuh `ai_messages_url`.
-- Untuk Anthropic API langsung, alamat resmi adalah `https://api.anthropic.com/v1/messages`.
-- Jangan menggunakan alamat default yang tidak pernah diuji.
-- Versi API, model, cara autentikasi, dan dukungan keluaran JSON harus dikonfirmasi pada penyedia yang benar-benar digunakan.
-- Untuk Anthropic API langsung, dokumentasi pada tanggal audit menggunakan versi `2026-10-21`. Versi tersebut tidak boleh dipaksakan ke gateway lain jika gateway tersebut mendokumentasikan versi berbeda.
-- Gunakan keluaran JSON terstruktur bila penyedia mendukungnya. Pemeriksaan angka oleh program tetap wajib karena kesesuaian JSON tidak membuktikan bahwa harga atau alasan analisis benar.
-- Isi laporan pasar dikirim sebagai data, bukan sebagai instruksi sistem.
-- AI tidak mendapat akses ke alat, berkas, jaringan, ataupun fungsi yang dapat melakukan transaksi.
+### State dan pemrosesan pesan (`analyzer_state.json`)
 
-### State dan pemrosesan pesan
+```json
+{
+  "next_offset": 100245,
+  "records": {
+    "100244": {
+      "update_id": 100244,
+      "chat_id": 123456789,
+      "message_id": 551,
+      "telegram_message_time": "2026-12-01T14:20:01Z",
+      "received_time": "2026-12-01T14:20:02Z",
+      "report_time": "2026-12-01T14:15:00Z",
+      "issuance_time": "2026-12-01T14:20:19Z",
+      "status": "SENT",
+      "failure_reason": null
+    }
+  }
+}
+```
 
-- Simpan `last_update_id`, status pemrosesan, dan informasi sinyal aktif yang masih berlaku.
-- Jangan menyimpan seluruh data pasar setelah analisis selesai.
-- Gunakan satu proses penerima untuk token yang sama.
-- Pesan diproses secara berurutan agar state tidak saling menimpa.
-- Tandai pesan sebagai selesai setelah hasil pengiriman Telegram diketahui.
-- Jika koneksi terputus setelah permintaan pengiriman tetapi sebelum jawaban Telegram diterima, status pengiriman dianggap tidak pasti. Jangan mengulang otomatis tanpa keputusan yang mencegah pesan ganda.
-- Jangan menjanjikan pengiriman tepat satu kali pada semua kondisi jaringan karena `sendMessage` tidak menyediakan kunci idempotensi dari aplikasi pengirim.
+- Retensi `records` dibatasi maksimal 1.000 `update_id` terbaru (FIFO berdasarkan urutan masuk) agar ukuran file state tidak tumbuh tanpa batas.
+- State valid: `RECEIVED`, `PROCESSING`, `SENT`, `FAILED`, `DELIVERY_UNKNOWN`.
+- Penulisan dilakukan atomik: tulis temp file pada direktori yang sama -> `flush()` -> `os.fsync()` -> `os.replace()`.
+- `sendMessage` Telegram tidak memiliki application idempotency key; kegagalan jaringan yang ambigu dicatat sebagai `DELIVERY_UNKNOWN` dan tidak dikirim ulang otomatis.
 
 ---
 
 ## Success Metrics
 
-- [ ] Laporan valid dapat menghasilkan satu kandidat LONG dan satu kandidat SHORT selama kedua kelompok memiliki data yang dapat diperiksa.
-- [ ] Waktu analisis ditargetkan selesai di bawah 90 detik pada persentil ke-95 dalam kondisi Binance, penyedia AI, dan Telegram normal.
-- [ ] Tidak ada harga yang dikirim tanpa sumber data Binance yang dapat dilacak.
-- [ ] Tidak ada hasil AI yang dikirim sebelum pemeriksaan struktur dan angka selesai.
-- [ ] Seluruh kesalahan susunan Entry, SL, dan TP terdeteksi dalam pengujian.
-- [ ] R:R dihitung benar pada setiap Entry.
-- [ ] R:R di bawah target ditandai secara jelas dan tidak dinyatakan lulus.
-- [ ] Tidak ada pemrosesan ganda untuk `update_id` yang sama dalam operasi normal.
-- [ ] Satu token Telegram tidak dijalankan oleh dua penerima `getUpdates`.
-- [ ] Tidak ada akses transaksi Binance dari analyzer.
-- [ ] Pipeline monitor lama tetap lulus pengujian sebelum dan sesudah penambahan analyzer.
-- [ ] API Key tidak muncul pada log, laporan, atau keluaran AI.
-- [ ] Semua pengujian US-001 sampai US-007 lulus sebelum penggunaan harian.
-
-Target waktu adalah ukuran layanan, bukan jaminan bahwa jaringan eksternal selalu merespons dalam batas tersebut.
+- [ ] Laporan monitor valid menghasilkan kandidat LONG dan/atau SHORT terverifikasi tanpa fabrikasi simbol, harga, atau nominal.
+- [ ] Waktu penyelesaian analisis menargetkan `< 90` detik pada p95 dalam kondisi jaringan/layanan eksternal normal (target layanan, bukan jaminan SLA eksternal).
+- [ ] 100% harga dan R:R pada laporan berasal dari kalkulasi `Decimal` terverifikasi dan kelipatan exact `tickSize`.
+- [ ] Nol pemrosesan ganda untuk `update_id` yang sama dalam jendela retensi state dan nol konflik receiver ganda pada token yang sama.
+- [ ] Nol pemanggilan endpoint akun/trading Binance dan nol regresi pada `tests/test_main.py`.
+- [ ] Nol kebocoran secret pada log, exception, prompt, laporan Telegram, maupun output unit test.
 
 ---
 
@@ -698,77 +537,71 @@ Target waktu adalah ukuran layanan, bukan jaminan bahwa jaringan eksternal selal
 
 | No. | Skenario | Hasil yang diharapkan |
 |---:|---|---|
-| 1 | Laporan lengkap diterima | Sepuluh koin terbaca dengan benar. |
-| 2 | Laporan menggunakan UTC | Waktu WIB ditampilkan dengan benar. |
-| 3 | Laporan tidak memiliki zona waktu | Laporan ditolak. |
-| 4 | Laporan lebih tua dari 60 menit | Laporan ditolak. |
-| 5 | Laporan memiliki koin duplikat | Laporan ditolak. |
-| 6 | Pengirim tidak diizinkan | Pesan tidak diproses. |
-| 7 | Dua penerima Telegram mencoba berjalan dengan token sama | Proses kedua dicegah atau memakai penerima yang sudah ada. |
-| 8 | Satu `update_id` diterima kembali | Tidak memulai analisis kedua. |
-| 9 | Pasangan bukan PERPETUAL USDT | Pasangan tidak valid. |
-| 10 | Status pasangan bukan TRADING | Pasangan tidak valid. |
-| 11 | Data BTCUSDT tidak tersedia | Analisis dihentikan. |
-| 12 | Satu koin gagal diambil | Koin tersebut ditandai tidak valid, koin valid lain tetap diproses. |
-| 13 | Semua koin pada satu kelompok tidak valid | Analisis dihentikan karena satu arah tidak dapat dipenuhi. |
-| 14 | `quoteVolume` dan `volume` berbeda | Volume laporan memakai `quoteVolume`. |
-| 15 | Kline belum selesai | Ditandai sebagai data sementara. |
-| 16 | API Binance memberi HTTP 429 | Pengambilan dihentikan sementara sesuai petunjuk layanan. |
-| 17 | AI memberi symbol di luar kelompok | Hasil ditolak dan diperbaiki satu kali. |
-| 18 | AI memberi Entry/SL/TP bukan angka | Hasil ditolak dan diperbaiki satu kali. |
-| 19 | AI memberi SL/TP pada sisi yang salah | Hasil ditolak. |
-| 20 | AI memberi dua Entry dengan urutan salah | Hasil ditolak. |
-| 21 | AI memberi TP dengan urutan salah | Hasil ditolak. |
-| 22 | R:R di bawah 1:1,5 | Kandidat tetap ditampilkan dengan peringatan. |
-| 23 | R:R memenuhi 1:1,5 | Kandidat ditandai memenuhi target. |
-| 24 | Harga tidak sesuai tickSize | Disesuaikan sesuai aturan tetap lalu dihitung ulang, atau ditolak. |
-| 25 | Harga Entry sudah tersentuh sebelum pengiriman | Kandidat dibatalkan sebagai sinyal baru. |
-| 26 | SL sudah tersentuh sebelum pengiriman | Kandidat dibatalkan. |
-| 27 | TP sudah tercapai sebelum pengiriman | Kandidat dibatalkan sebagai sinyal baru. |
-| 28 | Pengiriman Telegram berhasil | Status pengiriman disimpan. |
-| 29 | Pengiriman Telegram tidak diketahui hasilnya | Status tidak pasti dicatat; tidak mengulang otomatis. |
-| 30 | API Key kosong | Proses AI dihentikan dengan pesan yang aman. |
-| 31 | API Key salah | Kesalahan ditampilkan tanpa membocorkan nilai kunci. |
-| 32 | Respons AI terpotong atau ditolak | Respons tidak dipakai. |
-| 33 | Monitor lama dijalankan bersamaan | Perilaku monitor lama tidak berubah. |
-| 34 | Analyzer memulai putaran data | Tidak membatalkan putaran monitor lama. |
+| 1 | Konfigurasi valid & default | Settings dan secrets termuat terpisah; default terpasang benar. |
+| 2 | `bool` sebagai `int` / JSON `float` pada Decimal / timeout `> deadline` | Konfigurasi ditolak sebelum startup. |
+| 3 | Secret kosong atau placeholder | Startup analyzer gagal; secret tidak muncul di log/exception. |
+| 4 | Laporan valid 5 terkuat + 5 terlemah (UTC & WIB, bulan Indonesia) | 10 simbol terparse sesuai urutan, timestamp UTC-aware. |
+| 5 | Laporan pasar ekstrem (semua hijau/semua merah) | Tetap terparse valid selama angka finite dan urutan terjaga. |
+| 6 | Timezone hilang, laporan stale/future, duplikat simbol, atau jumlah `!= 5` | Laporan ditolak secara deterministik. |
+| 7 | User tidak berizin / chat grup / duplikat `update_id` | Diabaikan tanpa memanggil Binance atau AI. |
+| 8 | Token sudah dipakai receiver/webhook atau konflik HTTP 409 | Analyzer menyambung ke receiver eksisting / berhenti bersih tanpa `deleteWebhook`. |
+| 9 | Restart saat `PROCESSING` atau `DELIVERY_UNKNOWN` | `PROCESSING` menjadi `FAILED (interrupted_on_restart)`; `DELIVERY_UNKNOWN` tidak dikirim ulang. |
+| 10 | Simbol bukan `PERPETUAL`/`TRADING`/USDT atau melanggar filter | Simbol ditandai invalid; simbol lain tetap diproses. |
+| 11 | `BTCUSDT`, `/fapi/v1/time`, atau `exchangeInfo` gagal | Analisis berhenti fatal dengan pesan status gagal. |
+| 12 | HTTP 429 / HTTP 418 Binance | 429 backoff sesuai `Retry-After` dalam deadline; 418 hentikan segera dan gagalkan analisis. |
+| 13 | AI mengembalikan extra field, duplicate key, numeric string, `bool`, atau simbol di luar grup | Ditolak validator; maksimal 1 repair call (Call #2). |
+| 14 | Harga off-tick (`tickSize`) atau urutan Entry/SL/TP salah | Ditolak tanpa pembulatan otomatis. |
+| 15 | Gross R:R `< 1.5` vs `>= 1.5` | Keduanya tampil dengan label akurat (`DI BAWAH TARGET` vs `MEMENUHI`). |
+| 16 | `reference_margin_total_usdt` terisi vs `null` | Terisi: tampilkan simulasi + cek `minQty`/`maxQty`/`MIN_NOTIONAL` + rata-rata berbobot; `null`: `TIDAK DIKONFIGURASI`. |
+| 17 | Entry/TP tersentuh di `aggTrades` (termasuk gap) atau SL tersentuh di `markPriceKlines` 1m | Kandidat dibatalkan; maksimal 1 replacement call satu arah (Call #2) bila Call #2 belum terpakai. |
+| 18 | Pagination `aggTrades` > 1 halaman dan batas 5 halaman | Halaman 2+ memakai `fromId` tanpa `startTime`/`endTime`; jika > 5 halaman belum selesai, kandidat dibatalkan. |
+| 19 | Satu arah lolos verifikasi, arah lain gagal | Laporan satu arah dikirim dengan blok arah kosong `TIDAK TERSEDIA` + alasan lokal. |
+| 20 | Kedua arah gagal atau deadline 90 detik habis | Tidak mengirim harga sinyal; kirim pesan status gagal tersanitasi. |
+| 21 | Respons AI `max_tokens` / `refusal` / `tool_use` atau kebutuhan call ke-3 | Respons ditolak; call ke-3 dicegah. |
+| 22 | Monitor lama berjalan bersamaan & analyzer timeout | Monitor lama tidak berubah; `cancel_round()` milik monitor lama tidak pernah dipanggil. |
 
 ---
 
 ## Open Questions / Pre-Development Checks
 
-Hal berikut harus diperiksa sebelum pengembangan dimulai. Ini bukan alasan untuk menebak nilai atau mengubah repository tanpa pemeriksaan.
+Verifikasi item berikut pada repository dan provider aktual sebelum memulai US-001..US-009:
 
-1. **Integrasi repository:** periksa kode aktual untuk `main.BinanceClient.get`, `begin_round()`, `cancel_round()`, dan `deliver_telegram_report()`. Konfirmasi tanda tangan fungsi, cara kerja state, dan apakah penggunaan bersama dapat mengganggu pipeline monitor.
-2. **Penerima Telegram yang sudah ada:** pastikan apakah token bot saat ini sudah dipakai oleh proses `getUpdates` lain. Jika sudah, analyzer harus bergabung dengan penerima yang ada.
-3. **Penyedia AI:** isi `ai_messages_url`, `ai_model`, `ai_api_version`, dan `ai_auth_mode` berdasarkan dokumentasi serta hasil uji penyedia yang benar-benar digunakan.
-4. **Dukungan JSON terstruktur:** uji apakah penyedia kompatibel mendukung `output_config.format`. Jika tidak, gunakan keluaran teks JSON dengan pemeriksaan lokal.
-5. **Format laporan monitor:** pastikan laporan yang sudah ada memuat waktu dengan zona jelas, lima koin per kelompok, harga, persentase perubahan, dan volume USDT. Jika volume belum tersedia, format monitor harus diperbarui melalui perubahan terpisah dan diuji agar tidak merusak laporan lama.
-6. **Total margin acuan:** pengguna mengisi `reference_margin_total_usdt` jika ingin laporan menghitung nominal alokasi. Jangan menetapkan angka default yang mewakili saldo pengguna.
-7. **Pembagian dua Entry:** nilai awal yang disarankan 50:50 dan dapat diubah melalui konfigurasi. Nilai tersebut hanya rencana, bukan bukti bahwa kedua Entry benar-benar terisi.
-8. **Jumlah riwayat kline:** nilai awal 30 batang tiap interval harus dievaluasi terhadap ukuran permintaan, waktu analisis, dan kualitas hasil. Jangan menguranginya menjadi satu batang per interval.
-9. **Aturan pembulatan tickSize:** tetapkan dan uji arah pembulatan untuk Entry, SL, dan TP. Semua nilai yang telah dibulatkan harus dihitung ulang.
-10. **Batas data akhir:** tentukan dari uji lapangan batas waktu maksimum pengambilan data dan pemeriksaan ulang. Sistem harus membatalkan analisis ketika data tidak lagi segar.
+1. **Audit `main.BinanceClient`:** Pastikan kontrak `get`, `begin_round()`, `cancel_round()`, timeout, dan isolasi state terhadap monitor lama.
+2. **Audit Penerima Telegram:** Konfirmasi apakah `telegram_bot_token` saat ini memakai `getUpdates` atau webhook, lalu tetapkan titik hook analyzer tanpa consumer ganda.
+3. **Fixture Laporan Monitor Aktual:** Ambil minimal 1 sampel nyata dari monitor lama dan pastikan timestamp, zona waktu (`UTC`/`WIB`), 5 simbol per grup, perubahan 24 jam, harga laporan, dan `quoteVolume` USDT tersedia.
+4. **Kontrak Penyedia AI:** Konfirmasi `ai_messages_url`, `ai_model`, `ai_auth_mode`, kebutuhan `ai_api_version`, dan apakah `ai_structured_output_supported` teruji berfungsi pada provider target.
+5. **Preferensi Simulasi Nominal:** Tentukan apakah operator mengisi `reference_margin_total_usdt` atau membiarkannya `null` (default aman).
 
 ---
 
 ## Acuan dan Catatan Standar
 
-Dokumen ini menggunakan dokumentasi resmi layanan yang dipakai dan pedoman pengelolaan risiko AI.
-
 | Acuan | Digunakan untuk |
 |---|---|
-| Binance USDⓈ-M Futures REST API | Sumber harga, kline, status pasangan, aturan harga, Bid/Ask, kedalaman pasar, dan funding rate. |
-| Binance Futures General Information | Batas permintaan, respons error, dan penanganan HTTP 429/418. |
-| Binance Futures Liquidation Protocols | Perbedaan Last Price dan Mark Price serta pemicu likuidasi. |
-| Binance USDⓈ-M Cross Liquidation Calculation | Menjelaskan mengapa harga likuidasi Cross tidak dapat dihitung hanya dari alokasi awal satu posisi. |
-| Anthropic Messages API | Format komunikasi, header, dan respons API. |
-| Anthropic Structured Outputs | Keluaran JSON yang mengikuti skema bila penyedia mendukungnya. |
-| Telegram Bot API dan FAQ | Penerimaan pesan, offset, dan pengiriman balasan. |
-| NIST AI RMF dan Generative AI Profile | Pengelolaan, pengujian, dan pemantauan risiko penggunaan AI. |
-| OWASP Top 10 for LLM Applications 2026 | Risiko instruksi dari input, hasil AI yang tidak diperiksa, dan kewenangan AI yang berlebihan. |
+| Binance USDⓈ-M Futures REST API | Endpoint market data, `exchangeInfo` filters (`PRICE_FILTER`, `LOT_SIZE`, `MIN_NOTIONAL`), `aggTrades`, `markPriceKlines`, `depth`. |
+| Binance Futures General Information | Request weight, aturan parameter endpoint, backoff HTTP 429, dan penghentian pada HTTP 418. |
+| Anthropic Messages API & Versioning | Kontrak endpoint Messages, autentikasi header, header `anthropic-version`, dan validasi `stop_reason`. |
+| Telegram Bot API | `getUpdates`, offset, webhook exclusivity, `reply_parameters`, dan batas 4.096 karakter `sendMessage`. |
+| Python Standard Library (`json`, `decimal`, `datetime`, `zoneinfo`) | Parsing JSON ketat (`parse_float=Decimal`, `object_pairs_hook`), aritmetika desimal eksak, dan timezone aware. |
+| NIST AI RMF 1.0 & Generative AI Profile (NIST AI 600-1) | Panduan sukarela pengelolaan risiko AI, verifikasi keluaran, dan pembatasan kewenangan. |
+| OWASP Top 10 for LLM Applications (2025) | Mitigasi Prompt Injection (LLM01), Improper Output Handling (LLM05), dan Excessive Agency (LLM06). |
 
-**Catatan:** NIST dan OWASP adalah pedoman pengelolaan risiko AI, bukan standar yang membuktikan strategi scalping akan menguntungkan. Dokumentasi Binance, Anthropic, dan Telegram menjadi sumber utama untuk perilaku layanan yang digunakan. Strategi Entry/SL/TP tetap harus diuji dengan data historis dan simulasi sebelum digunakan dalam keputusan transaksi.
+Tautan resmi:
+
+- Binance USDⓈ-M Market Data: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api
+- Binance USDⓈ-M General Info: https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info
+- Binance Exchange Information: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information
+- Binance Aggregate Trades: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Compressed-Aggregate-Trades-List
+- Binance Mark Price Klines: https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Mark-Price-Kline-Candlestick-Data
+- Anthropic Messages API: https://docs.anthropic.com/en/api/messages
+- Anthropic API Versioning: https://docs.anthropic.com/en/api/versioning
+- Telegram Bot API: https://core.telegram.org/bots/api
+- Python `json`: https://docs.python.org/3/library/json.html
+- Python `decimal`: https://docs.python.org/3/library/decimal.html
+- Python `datetime`: https://docs.python.org/3/library/datetime.html
+- NIST AI RMF: https://www.nist.gov/itl/ai-risk-management-framework
+- NIST AI 600-1 (GenAI Profile): https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence
+- OWASP Top 10 for LLM Applications: https://genai.owasp.org/llm-top-10/
 
 ---
 
@@ -776,24 +609,12 @@ Dokumen ini menggunakan dokumentasi resmi layanan yang dipakai dan pedoman penge
 
 | Komponen | Keputusan |
 |---|---|
-| Penerimaan laporan Telegram | Dipertahankan |
-| 5 koin terkuat dan 5 koin terlemah | Dipertahankan |
-| Binance USDT-M Futures | Dipertahankan |
-| BTCUSDT sebagai pembanding | Dipertahankan |
-| Satu LONG dan satu SHORT | Dipertahankan selama data setiap kelompok tersedia |
-| AI menentukan kandidat | Dipertahankan |
-| AI menentukan Entry, SL, dan TP | Dipertahankan |
-| API kompatibel Anthropic | Dipertahankan |
-| Leverage acuan 20x | Dipertahankan |
-| Mode Cross | Dipertahankan |
-| Alokasi acuan 1–2% per posisi | Dipertahankan |
-| Maksimal dua Entry | Dipertahankan |
-| Maksimal tiga TP | Dipertahankan |
-| Target R:R 1:1,5 | Dipertahankan sebagai target; kekurangan ditampilkan sebagai peringatan |
-| Pemeriksaan angka dan harga | Wajib |
-| Pemeriksaan harga terakhir | Wajib |
-| Eksekusi transaksi otomatis | Tidak termasuk |
-| Akses saldo dan posisi akun Binance | Tidak termasuk |
-| Perubahan perilaku monitor lama | Tidak diperbolehkan |
-
-**Kesimpulan:** PRD ini mempertahankan keputusan penggunaan yang sudah ditetapkan, tetapi memperjelas hal-hal yang sebelumnya berpotensi menghasilkan data salah, hasil AI yang tidak diperiksa, pesan Telegram ganda, atau klaim risiko Cross yang keliru. Implementasi dapat dimulai setelah pemeriksaan integrasi repository dan pengaturan penyedia AI pada bagian *Open Questions / Pre-Development Checks* selesai.
+| Penerimaan laporan Telegram | Satu receiver aktif per token; chat pribadi terotorisasi saja |
+| Sumber simbol | 5 terkuat & 5 terlemah dari laporan monitor lama + `BTCUSDT` |
+| Data Binance | Publik USDⓈ-M Futures via shared client teraudit & context terisolasi |
+| Seleksi kandidat AI | Maksimal 1 LONG & 1 SHORT; maksimal 2 AI call (initial + 1 repair/replacement) |
+| Validasi harga & filter | `Decimal`, exact `tickSize` (tanpa rounding), `stepSize`, `minQty`/`maxQty`, `MIN_NOTIONAL` |
+| Target R:R | Gross R:R terhadap TP1, minimal `1:1.5` (di bawah target tetap tampil dengan peringatan) |
+| Acuan risiko & alokasi | CROSS 20x, alokasi awal 1–2% per posisi (referensi laporan saja) |
+| Verifikasi akhir | Snapshot segar + `aggTrades` (maks 5 halaman, bebas `-1128`) + `markPriceKlines` 1m |
+| Isolasi monitor lama & trading | 100% read-only; nol perubahan pada pipeline, jadwal, format, dan round state lama |
