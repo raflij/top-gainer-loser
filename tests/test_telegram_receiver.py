@@ -415,6 +415,34 @@ class TelegramReceiverTests(unittest.TestCase):
             self.assertEqual(rec_201.status, STATUS_DELIVERY_UNKNOWN)
             self.assertNotIn(secrets.telegram_bot_token, rec_201.failure_reason)
 
+    def test_chat_action_is_a_courtesy_and_never_touches_the_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AnalyzerStateStore(Path(tmp) / ANALYZER_STATE_FILE_NAME)
+            secrets = _sample_secrets()
+
+            session_ok = _FakeSession(
+                post_responses=[_FakeResponse(200, {"ok": True, "result": True})]
+            )
+            receiver_ok = TelegramReceiver(
+                _sample_settings(), secrets, store, session=session_ok
+            )
+            self.assertTrue(receiver_ok.send_chat_action(555444333))
+            url, kwargs = session_ok.post_calls[0]
+            self.assertTrue(url.endswith("/sendChatAction"))
+            self.assertEqual(kwargs["json"], {"chat_id": 555444333, "action": "typing"})
+
+            # A failed courtesy call returns False and never raises.
+            session_fail = _FakeSession(
+                post_responses=[requests.exceptions.ConnectionError("no route")]
+            )
+            receiver_fail = TelegramReceiver(
+                _sample_settings(), secrets, store, session=session_fail
+            )
+            self.assertFalse(receiver_fail.send_chat_action(555444333))
+
+            # No update record exists, so the state machine is untouched.
+            self.assertEqual(store.state.records, {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,9 +14,11 @@
     "ai_model": "claude-sonnet-4-20250514",
     "ai_auth_mode": "x-api-key",
     "ai_api_version": "2023-06-01",
-    "ai_max_tokens": 4096,
+    "ai_max_tokens": 8192,
     "ai_timeout_seconds": 30,
     "ai_structured_output_supported": false,
+    "ai_effort": "medium",
+    "ai_thinking_adaptive": true,
     "position_margin_allocation_pct": "1.5",
     "target_rr": "1.5",
     "entry_allocation_split": {

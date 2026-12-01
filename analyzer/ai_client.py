@@ -320,7 +320,12 @@ def build_system_prompt(settings: AnalyzerSettings) -> str:
         "('TINGGI'|'SEDANG'|'RENDAH'), 'entry_1' (number), 'entry_2' (number|null), "
         "'stop_loss' (number), 'take_profit' (1..3 numbers), 'reason' (1..3 non-empty "
         "Indonesian strings, each <= 240 chars).\n"
-        f"6. {output_instruction}"
+        "6. Every number you write in a 'reason' string must be copied verbatim from "
+        "the market data, with the DOT kept as the decimal separator. The value "
+        "'price_change_percent_24h': '-3.878' means minus three point eight seven "
+        "eight percent and must be written as '-3.878%', never as '-3,878%' and never "
+        "rescaled. Never insert a comma where the payload has a dot.\n"
+        f"7. {output_instruction}"
     )
 
 
@@ -466,13 +471,18 @@ class AIClient:
             "system": system_prompt,
             "messages": [dict(msg) for msg in messages],
         }
+        if self._settings.ai_thinking_adaptive:
+            payload["thinking"] = {"type": "adaptive"}
+        output_config: Dict[str, Any] = {}
+        if self._settings.ai_effort is not None:
+            output_config["effort"] = self._settings.ai_effort
         if self._settings.ai_structured_output_supported:
-            payload["output_config"] = {
-                "format": {
-                    "type": "json_schema",
-                    "schema": AI_RESPONSE_JSON_SCHEMA,
-                }
+            output_config["format"] = {
+                "type": "json_schema",
+                "schema": AI_RESPONSE_JSON_SCHEMA,
             }
+        if output_config:
+            payload["output_config"] = output_config
         return payload
 
     def request_messages(

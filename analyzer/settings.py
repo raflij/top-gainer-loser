@@ -19,6 +19,7 @@ LOCKED_MARGIN_MODE_REFERENCE = "CROSS"
 LOCKED_AI_MAX_CALLS_PER_ANALYSIS = 2
 
 VALID_AI_AUTH_MODES = frozenset({"x-api-key", "bearer"})
+VALID_AI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 VALID_DEPTH_LIMITS = frozenset({5, 10, 20, 50, 100, 500, 1000})
 
 DEFAULT_MAX_REPORT_AGE_MINUTES = 60
@@ -30,9 +31,14 @@ DEFAULT_KLINE_LIMIT_PER_INTERVAL = 30
 DEFAULT_DEPTH_LIMIT_SELECTED_SYMBOLS = 20
 
 DEFAULT_AI_API_VERSION = "2023-06-01"
-DEFAULT_AI_MAX_TOKENS = 4096
+# The analyzer prompt carries the full market snapshot, so the answer budget
+# must also cover the reasoning tokens of the adaptive thinking mode. The
+# 'high' effort level needs more than the 4096 tokens of a plain answer.
+DEFAULT_AI_MAX_TOKENS = 8192
 DEFAULT_AI_TIMEOUT_SECONDS = 30
 DEFAULT_AI_STRUCTURED_OUTPUT_SUPPORTED = False
+DEFAULT_AI_EFFORT = "medium"
+DEFAULT_AI_THINKING_ADAPTIVE = True
 
 DEFAULT_TARGET_RR = Decimal("1.5")
 DEFAULT_ENTRY_ALLOCATION_SPLIT: Mapping[str, Decimal] = MappingProxyType(
@@ -81,6 +87,8 @@ class AnalyzerSettings:
     target_rr: Decimal
     entry_allocation_split: Mapping[str, Decimal]
     reference_margin_total_usdt: Optional[Decimal]
+    ai_effort: Optional[str] = DEFAULT_AI_EFFORT
+    ai_thinking_adaptive: bool = DEFAULT_AI_THINKING_ADAPTIVE
 
 
 @dataclass(frozen=True, repr=False)
@@ -403,6 +411,23 @@ def load_analyzer_settings(path: Path) -> AnalyzerSettings:
         if "ai_structured_output_supported" in doc
         else DEFAULT_AI_STRUCTURED_OUTPUT_SUPPORTED
     )
+    if "ai_effort" in doc:
+        raw_effort = doc["ai_effort"]
+        if raw_effort is None:
+            ai_effort: Optional[str] = None
+        elif isinstance(raw_effort, str) and raw_effort in VALID_AI_EFFORTS:
+            ai_effort = raw_effort
+        else:
+            raise main.ConfigurationError(
+                f"setting 'ai_effort' must be null or one of {sorted(VALID_AI_EFFORTS)}"
+            )
+    else:
+        ai_effort = DEFAULT_AI_EFFORT
+    ai_thinking_adaptive = (
+        _require_bool(doc["ai_thinking_adaptive"], "ai_thinking_adaptive")
+        if "ai_thinking_adaptive" in doc
+        else DEFAULT_AI_THINKING_ADAPTIVE
+    )
 
     # Cross-timeout bounds
     if market_data_timeout_seconds > analysis_deadline_seconds:
@@ -472,6 +497,8 @@ def load_analyzer_settings(path: Path) -> AnalyzerSettings:
         ai_max_tokens=ai_max_tokens,
         ai_timeout_seconds=ai_timeout_seconds,
         ai_structured_output_supported=ai_structured_output_supported,
+        ai_effort=ai_effort,
+        ai_thinking_adaptive=ai_thinking_adaptive,
         position_margin_allocation_pct=position_margin_allocation_pct,
         target_rr=target_rr,
         entry_allocation_split=entry_allocation_split,

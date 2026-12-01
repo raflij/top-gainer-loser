@@ -7,5 +7,17 @@
   "retry_delays_seconds": [5, 10, 20],
   "max_data_age_minutes": 5,
   "log_retention_files": 7,
-  "excluded_assets": ["USDC", "STABLE"]
+  "excluded_assets": ["USDC", "STABLE"],
+  "analyzer": {
+    "telegram_allowed_user_ids": [995327162],
+    "ai_messages_url": "http://127.0.0.1:20128/v1/messages",
+    "ai_model": "ag/gemini-4-hydrogen-high",
+    "ai_auth_mode": "x-api-key",
+    "ai_timeout_seconds": 60,
+    "analysis_deadline_seconds": 120,
+    "ai_effort": "high",
+    "ai_thinking_adaptive": true,
+    "ai_max_tokens": 8192,
+    "position_margin_allocation_pct": "1.5"
+  }
 }

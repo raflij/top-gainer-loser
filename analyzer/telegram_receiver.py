@@ -27,6 +27,14 @@ MAX_STATE_RECORDS = 1000
 DEFAULT_TELEGRAM_TIMEOUT_SECONDS = 15
 _LOCK_BYTE_COUNT = 1
 
+CHAT_ACTION_TYPING = "typing"
+# Telegram drops a chat action after roughly five seconds, so the indicator is
+# repeated well inside that window.
+CHAT_ACTION_REFRESH_SECONDS = 4.0
+# A chat action is a courtesy, never a delivery obligation, so it gets a short
+# timeout and can never hold the analysis pipeline hostage.
+CHAT_ACTION_TIMEOUT_SECONDS = 3
+
 STATUS_RECEIVED = "RECEIVED"
 STATUS_PROCESSING = "PROCESSING"
 STATUS_SENT = "SENT"
@@ -601,6 +609,9 @@ class TelegramReceiver:
         self.session = session if session is not None else requests
         self.utc_now = utc_now
         self.request_timeout_seconds = request_timeout_seconds
+        # The typing indicator posts from a helper thread while the delivery
+        # posts from the main thread, and a requests.Session is not thread safe.
+        self._post_lock = threading.Lock()
         self.redactor = AnalyzerSecretRedactor(
             telegram_bot_token=secrets.telegram_bot_token,
             ai_api_key=secrets.ai_api_key,
@@ -698,11 +709,12 @@ class TelegramReceiver:
             "reply_parameters": {"message_id": reply_to_message_id},
         }
         try:
-            response = self.session.post(
-                url,
-                json=body,
-                timeout=self.request_timeout_seconds,
-            )
+            with self._post_lock:
+                response = self.session.post(
+                    url,
+                    json=body,
+                    timeout=self.request_timeout_seconds,
+                )
         except requests.exceptions.ConnectTimeout:
             return SendResult(
                 status=STATUS_FAILED,
@@ -740,6 +752,35 @@ class TelegramReceiver:
             return SendResult(status=STATUS_FAILED, reason=reason, message_id=None)
         reason = str(detail) if detail is not None else "delivery_unconfirmed"
         return SendResult(status=STATUS_DELIVERY_UNKNOWN, reason=reason, message_id=None)
+
+    def send_chat_action(self, chat_id: int, action: str = CHAT_ACTION_TYPING) -> bool:
+        """Post a Telegram chat action so the user sees a live typing indicator.
+
+        The indicator is a courtesy: every failure is swallowed and reported as
+        ``False`` so it can never disturb the analysis pipeline or the
+        terminal state machine of the delivery.
+        """
+        url = f"{main.TELEGRAM_BASE_URL}/bot{self.secrets.telegram_bot_token}/sendChatAction"
+        body = {"chat_id": chat_id, "action": action}
+        try:
+            with self._post_lock:
+                response = self.session.post(
+                    url,
+                    json=body,
+                    timeout=CHAT_ACTION_TIMEOUT_SECONDS,
+                )
+        except Exception:  # noqa: BLE001 - a courtesy call never breaks the run
+            return False
+        status = getattr(response, "status_code", None)
+        if status != 200:
+            return False
+        try:
+            payload = response.json()
+        except (ValueError, TypeError, AttributeError):
+            return False
+        # sendChatAction answers with {"ok": true, "result": true}; the result is
+        # a boolean, not the message object that classify_telegram_answer needs.
+        return isinstance(payload, dict) and payload.get("ok") is True
 
     def deliver_reply(self, update_id: int, text: str) -> SendResult:
         """Send reply for an active PROCESSING update_id and persist terminal state."""

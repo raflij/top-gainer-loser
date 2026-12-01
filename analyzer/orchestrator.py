@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -41,6 +42,7 @@ from analyzer.market_data import (
 )
 from analyzer.report_builder import (
     build_failure_report,
+    build_progress_notice,
     build_signal_report,
 )
 from analyzer.report_parser import ParsedMarketReport, ReportParseError, parse_market_report
@@ -56,6 +58,7 @@ from analyzer.telegram_receiver import (
     ANALYZER_STATE_FILE_NAME,
     AnalyzerStateStore,
     AuthorizedTelegramMessage,
+    CHAT_ACTION_REFRESH_SECONDS,
     STATUS_DELIVERY_UNKNOWN,
     STATUS_FAILED,
     STATUS_RECEIVED,
@@ -89,6 +92,73 @@ class AnalysisRunResult:
 
 class _AnalysisDeadlineExceeded(Exception):
     """Internal sentinel raised when the monotonic analysis deadline expires."""
+
+
+class _TypingIndicator:
+    """Keep a Telegram typing indicator alive while the analysis runs.
+
+    The indicator is a courtesy only. The thread is a daemon, every failure is
+    swallowed, and stopping it never touches the delivery state machine.
+    """
+
+    def __init__(
+        self,
+        receiver: TelegramReceiver,
+        chat_id: int,
+        *,
+        refresh_seconds: float = CHAT_ACTION_REFRESH_SECONDS,
+    ) -> None:
+        self._receiver = receiver
+        self._chat_id = chat_id
+        self._refresh_seconds = max(0.5, float(refresh_seconds))
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="analyzer-typing-indicator",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.join(timeout=1.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._receiver.send_chat_action(self._chat_id)
+            self._stop.wait(self._refresh_seconds)
+
+
+def _send_progress_notice(
+    receiver: TelegramReceiver,
+    update_id: int,
+    stage: str,
+) -> None:
+    """Send the immediate acknowledgement that the analysis has started.
+
+    The notice is deliberately not part of the terminal delivery state: it
+    never marks the update as sent and its failure is ignored, so the real
+    report still owns the final state transition.
+    """
+    record = receiver.store.get_record(update_id)
+    if record is None:
+        return
+    try:
+        receiver.send_reply(
+            record.chat_id,
+            record.message_id,
+            build_progress_notice(stage),
+        )
+    except Exception:  # noqa: BLE001 - a courtesy notice never breaks the run
+        return
 
 
 def _remaining_seconds(deadline_monotonic: float, monotonic_fn: Callable[[], float]) -> float:
@@ -137,8 +207,12 @@ def _deliver_messages(
     receiver: TelegramReceiver,
     update_id: int,
     messages: Sequence[str],
+    *,
+    before_delivery: Optional[Callable[[], None]] = None,
 ) -> Tuple[str, Optional[str], Tuple[int, ...]]:
     """Send 1 or 2 plain-text messages for an active PROCESSING update_id."""
+    if before_delivery is not None:
+        before_delivery()
     if not messages:
         receiver.store.mark_failed(update_id, "empty_report_messages")
         return STATUS_FAILED, "empty_report_messages", ()
@@ -181,6 +255,7 @@ def _send_failure_notice(
     short_unavailable_reason: Optional[str],
     redactor: AnalyzerSecretRedactor,
     ai_calls_made: int,
+    before_delivery: Optional[Callable[[], None]] = None,
 ) -> AnalysisRunResult:
     failure_messages = build_failure_report(
         reason=reason,
@@ -190,7 +265,12 @@ def _send_failure_notice(
         short_unavailable_reason=short_unavailable_reason,
         redactor=redactor,
     )
-    status, send_reason, msg_ids = _deliver_messages(receiver, update_id, failure_messages)
+    status, send_reason, msg_ids = _deliver_messages(
+        receiver,
+        update_id,
+        failure_messages,
+        before_delivery=before_delivery,
+    )
     return AnalysisRunResult(
         update_id=update_id,
         status=status,
@@ -214,7 +294,12 @@ def process_authorized_message(
     sleep: Callable[[float], None] = time.sleep,
     logger: Optional[logging.Logger] = None,
 ) -> AnalysisRunResult:
-    """Run the bounded end-to-end analysis pipeline for one authorized Telegram update."""
+    """Run the bounded end-to-end analysis pipeline for one authorized Telegram update.
+
+    The user gets an immediate acknowledgement and a live typing indicator
+    while the pipeline runs, so a long analysis never looks like a silent bot.
+    Both signals are courtesies: they never own the terminal delivery state.
+    """
     redactor = AnalyzerSecretRedactor(
         telegram_bot_token=secrets.telegram_bot_token,
         ai_api_key=secrets.ai_api_key,
@@ -235,6 +320,47 @@ def process_authorized_message(
     if existing.status == STATUS_RECEIVED:
         receiver.store.mark_processing(message.update_id)
 
+    _send_progress_notice(receiver, message.update_id, "Menyiapkan data pasar Binance")
+
+    indicator = _TypingIndicator(receiver, message.chat_id)
+    indicator.start()
+    try:
+        return _analyze_and_deliver(
+            message,
+            settings=settings,
+            secrets=secrets,
+            receiver=receiver,
+            exchange_info_cache=exchange_info_cache,
+            binance_session=binance_session,
+            ai_session=ai_session,
+            monotonic=monotonic,
+            utc_now=utc_now,
+            sleep=sleep,
+            redactor=redactor,
+            logger=log,
+            stop_indicator=indicator.stop,
+        )
+    finally:
+        indicator.stop()
+
+
+def _analyze_and_deliver(
+    message: AuthorizedTelegramMessage,
+    *,
+    settings: AnalyzerSettings,
+    secrets: AnalyzerSecrets,
+    receiver: TelegramReceiver,
+    exchange_info_cache: Optional[ExchangeInfoCache],
+    binance_session: Any,
+    ai_session: Any,
+    monotonic: Callable[[], float],
+    utc_now: Callable[[], datetime],
+    sleep: Callable[[float], None],
+    redactor: AnalyzerSecretRedactor,
+    logger: logging.Logger,
+    stop_indicator: Optional[Callable[[], None]] = None,
+) -> AnalysisRunResult:
+    """Run the analysis pipeline and deliver its result for one authorized update."""
     start_monotonic = monotonic()
     deadline_monotonic = start_monotonic + float(settings.analysis_deadline_seconds)
 
@@ -244,7 +370,7 @@ def process_authorized_message(
         secrets,
         session=ai_session,
         redactor=redactor,
-        logger=log,
+        logger=logger,
     )
     long_unavailable_reason: Optional[str] = None
     short_unavailable_reason: Optional[str] = None
@@ -326,6 +452,7 @@ def process_authorized_message(
                     short_unavailable_reason=short_unavailable_reason,
                     redactor=redactor,
                     ai_calls_made=ai_client.calls_made,
+                    before_delivery=stop_indicator,
                 )
 
             remaining = _check_deadline(deadline_monotonic, monotonic)
@@ -500,6 +627,7 @@ def process_authorized_message(
                 short_unavailable_reason=short_unavailable_reason,
                 redactor=redactor,
                 ai_calls_made=ai_client.calls_made,
+                before_delivery=stop_indicator,
             )
 
         # 6. Final deadline check before capturing issuance_time and sending signal
@@ -521,7 +649,10 @@ def process_authorized_message(
         )
 
         status, send_reason, msg_ids = _deliver_messages(
-            receiver, message.update_id, built.messages
+            receiver,
+            message.update_id,
+            built.messages,
+            before_delivery=stop_indicator,
         )
         return AnalysisRunResult(
             update_id=message.update_id,
@@ -545,6 +676,7 @@ def process_authorized_message(
             short_unavailable_reason=short_unavailable_reason,
             redactor=redactor,
             ai_calls_made=ai_client.calls_made,
+            before_delivery=stop_indicator,
         )
     except (
         ReportParseError,
@@ -563,6 +695,7 @@ def process_authorized_message(
             short_unavailable_reason=short_unavailable_reason,
             redactor=redactor,
             ai_calls_made=ai_client.calls_made,
+            before_delivery=stop_indicator,
         )
     except Exception as exc:  # noqa: BLE001
         safe_detail = sanitize_analyzer_exception(exc, redactor)
@@ -576,6 +709,7 @@ def process_authorized_message(
             short_unavailable_reason=short_unavailable_reason,
             redactor=redactor,
             ai_calls_made=ai_client.calls_made,
+            before_delivery=stop_indicator,
         )
 
 

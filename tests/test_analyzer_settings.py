@@ -9,6 +9,7 @@ from analyzer.settings import (
     AnalyzerSecretRedactor,
     DEFAULT_AI_API_VERSION,
     DEFAULT_AI_MAX_TOKENS,
+    DEFAULT_AI_EFFORT,
     DEFAULT_AI_STRUCTURED_OUTPUT_SUPPORTED,
     DEFAULT_AI_TIMEOUT_SECONDS,
     DEFAULT_ANALYSIS_DEADLINE_SECONDS,
@@ -355,6 +356,45 @@ class AnalyzerSettingsTests(unittest.TestCase):
         gitignore = (main.BASE_DIR / ".gitignore").read_text(encoding="utf-8")
         lines = {line.strip() for line in gitignore.splitlines()}
         self.assertTrue("/secrets.json" in lines or "secrets.json" in lines)
+
+    def test_ai_effort_and_thinking_adaptive_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = _minimal_valid_settings()
+            path = _write_json(Path(tmp), "settings.json", doc)
+            defaulted = load_analyzer_settings(path)
+            self.assertEqual(defaulted.ai_effort, "medium")
+            self.assertIs(defaulted.ai_thinking_adaptive, True)
+
+            for level in ("low", "medium", "high", "xhigh", "max", None):
+                doc["ai_effort"] = level
+                doc["ai_thinking_adaptive"] = False
+                path = _write_json(Path(tmp), "settings.json", doc)
+                loaded = load_analyzer_settings(path)
+                self.assertEqual(loaded.ai_effort, level)
+                self.assertIs(loaded.ai_thinking_adaptive, False)
+
+            for bad_effort in ("", "HIGH", "ultra", 123, True):
+                doc = _minimal_valid_settings()
+                doc["ai_effort"] = bad_effort
+                path = _write_json(Path(tmp), "settings.json", doc)
+                with self.assertRaises(main.ConfigurationError):
+                    load_analyzer_settings(path)
+
+            doc = _minimal_valid_settings()
+            doc["ai_thinking_adaptive"] = "true"
+            path = _write_json(Path(tmp), "settings.json", doc)
+            with self.assertRaises(main.ConfigurationError):
+                load_analyzer_settings(path)
+
+    def test_answer_budget_covers_the_reasoning_tokens_of_adaptive_thinking(self) -> None:
+        # The analyzer prompt carries the whole market snapshot, so the answer
+        # budget must also cover the reasoning tokens of the adaptive mode.
+        # A 4096 budget truncates the answer at the 'high' effort level.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_json(Path(tmp), "settings.json", _minimal_valid_settings())
+            settings = load_analyzer_settings(path)
+        self.assertEqual(settings.ai_max_tokens, DEFAULT_AI_MAX_TOKENS)
+        self.assertGreaterEqual(settings.ai_max_tokens, 8192)
 
 
 if __name__ == "__main__":

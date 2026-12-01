@@ -19,6 +19,36 @@ TELEGRAM_MAX_CHARS = main.TELEGRAM_MAX_CHARS
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
+# Visual vocabulary of the report. One constant per semantic role keeps the
+# rendered message consistent and lets the whole layout change in one place.
+_ICON_BRAND = "⚡"
+_ICON_LONG = "🟢"
+_ICON_SHORT = "🔴"
+_ICON_OK = "✅"
+_ICON_FAIL = "❌"
+_ICON_WARN = "⚠️"
+_ICON_INFO = "ℹ️"
+_ICON_CALENDAR = "🗓"
+_ICON_TIMER = "⏱"
+_ICON_LAUNCH = "🚀"
+_ICON_HOURGLASS = "⏳"
+_ICON_LOCK = "🔒"
+_ICON_CLOCK = "🕒"
+_ICON_CONFIDENCE = "📊"
+_ICON_PRICE = "💵"
+_ICON_TREND = "📈"
+_ICON_VOLUME = "💰"
+_ICON_ENTRY = "🎯"
+_ICON_STOP_LOSS = "🛑"
+_ICON_TAKE_PROFIT = "🏁"
+_ICON_REASON = "💡"
+_ICON_CALC = "🧮"
+_ICON_DOCUMENT = "📄"
+
+_SEPARATOR = "─" * 30
+_BULLET = "•"
+_MIDDLE_DOT = " · "
+
 
 @dataclass(frozen=True)
 class BuiltTelegramReport:
@@ -114,7 +144,7 @@ def _format_entry_qty_flags(entry: EntryEvaluation) -> str:
         flags.append("di bawah MIN_NOTIONAL")
     if not flags:
         return ""
-    return f" [PERINGATAN: {', '.join(flags)}]"
+    return f" {_ICON_WARN} {', '.join(flags)}"
 
 
 def _render_header(
@@ -128,33 +158,35 @@ def _render_header(
     has_short: bool,
 ) -> str:
     if has_long and has_short:
-        status_line = "Status Sinyal: LENGKAP (LONG & SHORT)"
-    elif has_long:
-        status_line = "Status Sinyal: PARSIAL (Hanya LONG tersedia; SHORT tidak tersedia)"
+        status_icon = _ICON_OK
+        status_line = "LENGKAP · LONG & SHORT"
     else:
-        status_line = "Status Sinyal: PARSIAL (Hanya SHORT tersedia; LONG tidak tersedia)"
+        status_icon = _ICON_WARN
+        missing = "SHORT" if has_long else "LONG"
+        status_line = f"PARSIAL · {missing} tidak tersedia"
 
     alloc_pct_text = _format_allocation_pct(settings.position_margin_allocation_pct)
     lines = [
-        "ANALISIS SCALPING FUTURES (USDⓈ-M)",
-        status_line,
-        f"Tanggal Laporan: {format_wib_date(report_time)}",
-        f"Waktu Laporan: {format_wib_time(report_time, include_seconds=False)}",
-        f"Waktu Analisis: {format_wib_datetime(analysis_time, include_seconds=True)}",
-        f"Waktu Penerbitan: {format_wib_datetime(issuance_time, include_seconds=True)}",
+        f"{_ICON_BRAND} SCALPING FUTURES USDⓈ-M",
+        f"{status_icon} {status_line}",
+        "",
         (
-            f"Berlaku Hingga: {format_wib_datetime(expiry_time, include_seconds=True)} "
+            f"{_ICON_CALENDAR} Laporan: {format_wib_date(report_time)}"
+            f"{_MIDDLE_DOT}{format_wib_time(report_time, include_seconds=False)}"
+        ),
+        f"{_ICON_CLOCK} Analisis: {format_wib_datetime(analysis_time, include_seconds=True)}",
+        f"{_ICON_LAUNCH} Terbit: {format_wib_datetime(issuance_time, include_seconds=True)}",
+        (
+            f"{_ICON_TIMER} Berlaku: {format_wib_datetime(expiry_time, include_seconds=True)} "
             f"({settings.signal_validity_minutes} menit)"
         ),
         (
-            f"Mode acuan: {settings.margin_mode_reference} | "
-            f"Leverage acuan: {settings.leverage_reference}x | "
-            f"Alokasi margin acuan: {alloc_pct_text}"
+            f"{_ICON_LOCK} Acuan: {settings.margin_mode_reference}"
+            f"{_MIDDLE_DOT}{settings.leverage_reference}x"
+            f"{_MIDDLE_DOT}alokasi {alloc_pct_text} "
+            "(acuan laporan, bukan setelan akun Binance)"
         ),
-        (
-            "Catatan Acuan: Mode, leverage, dan alokasi margin di atas hanya acuan "
-            "pelaporan, bukan pengaturan akun Binance."
-        ),
+        _SEPARATOR,
     ]
     return "\n".join(lines)
 
@@ -172,47 +204,51 @@ def _render_candidate_block(
     step_size = candidate.snapshot.filters.step_size
     data_ts = _resolve_candidate_data_timestamp(candidate, analysis_time)
 
+    direction_icon = _ICON_LONG if direction_label == "LONG" else _ICON_SHORT
     last_price_str = main.format_price(candidate.snapshot.last_price, tick_size)
     change_str = main.format_percentage(candidate.snapshot.price_change_percent)
     volume_str = main.format_quote_volume(candidate.snapshot.quote_volume_24h)
 
-    entry1_price_str = main.format_price(candidate.entry_1.price, tick_size)
     entry1_line = (
-        f"Entry 1: {entry1_price_str} | "
-        f"R:R Kotor (TP1): {_format_rr(candidate.entry_1.gross_rr)} "
+        f"{_ICON_ENTRY} Entry 1: {main.format_price(candidate.entry_1.price, tick_size)}"
+        f"{_MIDDLE_DOT}R:R {_format_rr(candidate.entry_1.gross_rr)} "
         f"({candidate.entry_1.rr_status})"
     )
 
     if candidate.entry_2 is not None:
-        entry2_price_str = main.format_price(candidate.entry_2.price, tick_size)
         entry2_line = (
-            f"Entry 2: {entry2_price_str} | "
-            f"R:R Kotor (TP1): {_format_rr(candidate.entry_2.gross_rr)} "
+            f"{_ICON_ENTRY} Entry 2: {main.format_price(candidate.entry_2.price, tick_size)}"
+            f"{_MIDDLE_DOT}R:R {_format_rr(candidate.entry_2.gross_rr)} "
             f"({candidate.entry_2.rr_status})"
         )
     else:
-        entry2_line = "Entry 2: TIDAK ADA"
-
-    sl_str = main.format_price(candidate.stop_loss, tick_size)
-    tp_parts = [
-        f"TP{idx} {main.format_price(tp, tick_size)}"
-        for idx, tp in enumerate(candidate.take_profits, start=1)
-    ]
+        entry2_line = f"{_ICON_ENTRY} Entry 2: TIDAK ADA"
 
     lines = [
-        f"[{direction_label}] {candidate.symbol}",
-        f"Penilaian AI: {candidate.confidence} (kualitatif, tidak terkalibrasi)",
-        f"Harga Terakhir (Analisis): {last_price_str} USDT",
-        f"Perubahan 24J: {change_str} | Volume 24J: {volume_str} USDT",
-        f"Waktu Data: {format_wib_datetime(data_ts, include_seconds=True)}",
-        f"Verifikasi Sentuhan & Kesegaran: {verification_status}",
+        f"{direction_icon} {direction_label} — {candidate.symbol}",
+        (
+            f"{_ICON_CONFIDENCE} Penilaian: {candidate.confidence} "
+            "(kualitatif, tidak terkalibrasi)"
+        ),
+        f"{_ICON_PRICE} Harga: {last_price_str} USDT",
+        (
+            f"{_ICON_TREND} 24J: {change_str}"
+            f"{_MIDDLE_DOT}{_ICON_VOLUME} Volume: {volume_str} USDT"
+        ),
+        (
+            f"{_ICON_CLOCK} Data: {format_wib_datetime(data_ts, include_seconds=True)}"
+            f"{_MIDDLE_DOT}{_ICON_OK} Verifikasi: {verification_status}"
+        ),
+        "",
         entry1_line,
         entry2_line,
-        f"Stop Loss: {sl_str} (MARK_PRICE)",
-        f"Take Profit: {' | '.join(tp_parts)}",
-        "Alasan AI:",
+        f"{_ICON_STOP_LOSS} Stop Loss: {main.format_price(candidate.stop_loss, tick_size)} (MARK_PRICE)",
     ]
 
+    for idx, tp in enumerate(candidate.take_profits, start=1):
+        lines.append(f"{_ICON_TAKE_PROFIT} TP{idx}: {main.format_price(tp, tick_size)}")
+
+    lines.extend(["", f"{_ICON_REASON} Alasan:"])
     for raw_reason in candidate.reasons:
         safe_reason = sanitize_dynamic_text(
             raw_reason,
@@ -220,7 +256,7 @@ def _render_candidate_block(
             max_len=reason_max_chars,
         )
         if safe_reason:
-            lines.append(f"- {safe_reason}")
+            lines.append(f"{_BULLET} {safe_reason}")
 
     if candidate.allocation is not None:
         alloc = candidate.allocation
@@ -229,13 +265,13 @@ def _render_candidate_block(
         ind_margin_str = main.format_quote_volume(alloc.indicative_margin_usdt)
         ind_notional_str = main.format_quote_volume(alloc.indicative_notional_usdt)
 
-        lines.append("Simulasi Alokasi (Estimasi):")
+        lines.extend(["", f"{_ICON_CALC} Simulasi Alokasi (Estimasi):"])
         lines.append(
-            f"- Margin Indikatif ({alloc_pct_str} dari {ref_margin_str} USDT): "
-            f"{ind_margin_str} USDT"
+            f"{_BULLET} Margin: {ind_margin_str} USDT "
+            f"({alloc_pct_str} dari {ref_margin_str} USDT)"
         )
         lines.append(
-            f"- Notional Indikatif ({alloc.leverage_reference}x): {ind_notional_str} USDT"
+            f"{_BULLET} Notional: {ind_notional_str} USDT ({alloc.leverage_reference}x)"
         )
 
         if (
@@ -246,7 +282,7 @@ def _render_candidate_block(
             notional1_str = main.format_quote_volume(candidate.entry_1.notional_usdt)
             flags1 = _format_entry_qty_flags(candidate.entry_1)
             lines.append(
-                f"- Estimasi Qty Entry 1: {qty1_str} (Notional: {notional1_str} USDT){flags1}"
+                f"{_BULLET} Qty Entry 1: {qty1_str} (notional {notional1_str} USDT){flags1}"
             )
 
         if (
@@ -258,30 +294,29 @@ def _render_candidate_block(
             notional2_str = main.format_quote_volume(candidate.entry_2.notional_usdt)
             flags2 = _format_entry_qty_flags(candidate.entry_2)
             lines.append(
-                f"- Estimasi Qty Entry 2: {qty2_str} (Notional: {notional2_str} USDT){flags2}"
+                f"{_BULLET} Qty Entry 2: {qty2_str} (notional {notional2_str} USDT){flags2}"
             )
 
         if alloc.simulated_avg_entry is not None:
             avg_entry_str = main.format_price(alloc.simulated_avg_entry, tick_size)
-            lines.append(f"- Rata-rata Entry Tertimbang (Simulasi): {avg_entry_str} USDT")
-
-        if alloc.combined_gross_rr is not None and alloc.combined_rr_status is not None:
-            lines.append(
-                f"- R:R Kotor Gabungan (TP1): {_format_rr(alloc.combined_gross_rr)} "
-                f"({alloc.combined_rr_status})"
-            )
+            summary = f"{_BULLET} Rata-rata entry: {avg_entry_str} USDT"
+            if alloc.combined_gross_rr is not None and alloc.combined_rr_status is not None:
+                summary += (
+                    f"{_MIDDLE_DOT}R:R gabungan {_format_rr(alloc.combined_gross_rr)} "
+                    f"({alloc.combined_rr_status})"
+                )
+            lines.append(summary)
     else:
-        lines.append("Simulasi nominal: TIDAK DIKONFIGURASI")
+        lines.extend(["", f"{_ICON_CALC} Simulasi nominal: TIDAK DIKONFIGURASI"])
 
-    if candidate.warnings:
-        for warning in candidate.warnings:
-            safe_warning = sanitize_dynamic_text(
-                warning,
-                redactor=redactor,
-                max_len=reason_max_chars,
-            )
-            if safe_warning:
-                lines.append(f"Peringatan: {safe_warning}")
+    for warning in candidate.warnings:
+        safe_warning = sanitize_dynamic_text(
+            warning,
+            redactor=redactor,
+            max_len=reason_max_chars,
+        )
+        if safe_warning:
+            lines.append(f"{_ICON_WARN} Peringatan: {safe_warning}")
 
     return "\n".join(lines)
 
@@ -298,10 +333,11 @@ def _render_unavailable_block(
         redactor=redactor,
         max_len=reason_max_chars,
     )
+    direction_icon = _ICON_LONG if direction_label == "LONG" else _ICON_SHORT
     return "\n".join(
         [
-            f"[{direction_label}] — TIDAK TERSEDIA",
-            f"Alasan: {safe_reason}",
+            f"{direction_icon} {direction_label} — TIDAK TERSEDIA",
+            f"{_ICON_INFO} Alasan: {safe_reason}",
         ]
     )
 
@@ -309,13 +345,14 @@ def _render_unavailable_block(
 def _render_risk_disclosure() -> str:
     return "\n".join(
         [
-            "Pengungkapan Risiko (CROSS):",
-            "- Cross Margin menggunakan saldo margin bersama; pergerakan harga berlawanan berisiko terhadap seluruh saldo margin terkait.",
-            "- Acuan alokasi 1-2% adalah margin awal referensi, bukan batas kerugian maksimum (max-loss cap).",
-            "- Seluruh estimasi R:R dan alokasi belum memperhitungkan fee transaksi, funding rate, dan slippage.",
-            "- Sentuhan harga pada data trade historis tidak menjamin order akan terisi (fill).",
-            "- Sistem bersifat read-only dan tidak memiliki visibilitas saldo, posisi terbuka, atau margin akun Binance Anda.",
-            "- Eksekusi order dan manajemen risiko sepenuhnya dilakukan secara manual oleh pengguna.",
+            _SEPARATOR,
+            f"{_ICON_WARN} CATATAN RISIKO (CROSS):",
+            f"{_BULLET} Cross memakai saldo margin bersama; pergerakan harga berlawanan berisiko ke seluruh saldo margin terkait.",
+            f"{_BULLET} Acuan alokasi 1-2% adalah margin awal referensi, bukan batas kerugian maksimum.",
+            f"{_BULLET} Estimasi R:R dan alokasi belum memperhitungkan fee transaksi, funding rate, dan slippage.",
+            f"{_BULLET} Sentuhan harga pada data historis tidak menjamin order akan terisi (fill).",
+            f"{_BULLET} Sistem read-only dan tidak melihat saldo, posisi terbuka, atau margin akun Binance Anda.",
+            f"{_BULLET} Eksekusi order dan manajemen risiko sepenuhnya dilakukan manual oleh pengguna.",
         ]
     )
 
@@ -449,6 +486,16 @@ def build_signal_report(
     )
 
 
+def build_progress_notice(stage: str) -> str:
+    """Build the short acknowledgement sent while the analysis is still running."""
+    return "\n".join(
+        [
+            f"{_ICON_HOURGLASS} Menganalisis laporan…",
+            f"{_ICON_INFO} Tahap: {stage}",
+        ]
+    )
+
+
 def build_failure_report(
     *,
     reason: str,
@@ -467,16 +514,20 @@ def build_failure_report(
     )
 
     lines = [
-        "STATUS ANALISIS SCALPING FUTURES (USDⓈ-M)",
-        "Status: TIDAK ADA SINYAL DITERBITKAN",
-        f"Waktu Status: {format_wib_datetime(failure_utc, include_seconds=True)}",
+        f"{_ICON_WARN} SCALPING FUTURES USDⓈ-M — TIDAK DAPAT DIPROSES",
+        f"{_ICON_FAIL} TIDAK ADA SINYAL DITERBITKAN",
+        (
+            f"{_ICON_CLOCK} Status: "
+            f"{format_wib_datetime(failure_utc, include_seconds=True)}"
+        ),
     ]
     if report_time is not None:
         report_utc = _require_utc_datetime(report_time, "report_time")
         lines.append(
-            f"Waktu Laporan Acuan: {format_wib_datetime(report_utc, include_seconds=False)}"
+            f"{_ICON_CALENDAR} Laporan acuan: "
+            f"{format_wib_datetime(report_utc, include_seconds=False)}"
         )
-    lines.append(f"Alasan: {safe_reason}")
+    lines.append(f"{_ICON_INFO} Alasan: {safe_reason}")
 
     if long_unavailable_reason:
         safe_long = sanitize_dynamic_text(
@@ -484,17 +535,20 @@ def build_failure_report(
             redactor=redactor,
             max_len=300,
         )
-        lines.append(f"[LONG] — TIDAK TERSEDIA: {safe_long}")
+        lines.append(f"{_ICON_LONG} LONG — TIDAK TERSEDIA: {safe_long}")
     if short_unavailable_reason:
         safe_short = sanitize_dynamic_text(
             short_unavailable_reason,
             redactor=redactor,
             max_len=300,
         )
-        lines.append(f"[SHORT] — TIDAK TERSEDIA: {safe_short}")
+        lines.append(f"{_ICON_SHORT} SHORT — TIDAK TERSEDIA: {safe_short}")
 
-    lines.append(
-        "Catatan: Sistem read-only; tidak ada order yang dipasang dan tidak ada sinyal aktif yang berlaku."
+    lines.extend(
+        [
+            _SEPARATOR,
+            f"{_ICON_LOCK} Sistem read-only; tidak ada order yang dipasang dan tidak ada sinyal aktif yang berlaku.",
+        ]
     )
 
     message = "\n".join(lines)

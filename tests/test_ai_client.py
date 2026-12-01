@@ -298,7 +298,7 @@ class TestAIClient(unittest.TestCase):
         self.assertEqual(call["headers"]["Content-Type"], "application/json")
         self.assertEqual(call["timeout"], 12.5)
         self.assertNotIn("tools", call["json"])
-        self.assertNotIn("output_config", call["json"])
+        self.assertNotIn("format", call["json"].get("output_config", {}))
 
         # Case 2: bearer auth, anthropic-version omitted, structured output on
         settings_2 = _make_settings(
@@ -319,8 +319,8 @@ class TestAIClient(unittest.TestCase):
         self.assertNotIn("anthropic-version", call_2["headers"])
         self.assertEqual(call_2["timeout"], 30.0)  # capped by ai_timeout_seconds
         self.assertEqual(
-            call_2["json"]["output_config"],
-            {"format": {"type": "json_schema", "schema": AI_RESPONSE_JSON_SCHEMA}},
+            call_2["json"]["output_config"]["format"],
+            {"type": "json_schema", "schema": AI_RESPONSE_JSON_SCHEMA},
         )
 
     def test_prompts_contain_validated_data_no_depth_and_no_secrets(self) -> None:
@@ -341,6 +341,13 @@ class TestAIClient(unittest.TestCase):
         self.assertNotIn("asks", user_text)
         self.assertNotIn(secrets.ai_api_key, sys_prompt + user_text)
         self.assertNotIn(secrets.telegram_bot_token, sys_prompt + user_text)
+
+        # A free-text 'reason' string must quote the payload values verbatim, so
+        # the system prompt has to forbid the comma-as-decimal-separator rewrite
+        # that turned '-3.878' into '-3,878%' in a live report.
+        self.assertIn("copied verbatim from the market data", sys_prompt)
+        self.assertIn("DOT kept as the decimal separator", sys_prompt)
+        self.assertIn("price_change_percent_24h", sys_prompt)
 
         _, repair_msgs = build_repair_prompt(
             report,
@@ -513,7 +520,40 @@ class TestAIClient(unittest.TestCase):
             remaining_deadline_seconds=10.0,
         )
         self.assertIs(session.calls[0]["json"]["stream"], False)
+        self.assertEqual(session.calls[0]["json"]["thinking"], {"type": "adaptive"})
+        self.assertEqual(session.calls[0]["json"]["output_config"], {"effort": "medium"})
         self.assertEqual(result.parsed_json["long"]["symbol"], "LONG1USDT")
+
+    def test_effort_and_thinking_can_be_configured_or_omitted(self) -> None:
+        envelope = {
+            "id": "msg_01",
+            "model": "claude-opus-5-5",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": _valid_ai_json_text()}],
+        }
+        session = _FakeSession(
+            [_FakeHttpResponse(200, envelope), _FakeHttpResponse(200, envelope)]
+        )
+        client_high = AIClient(
+            _make_settings(ai_effort="high", ai_thinking_adaptive=True, ai_structured_output_supported=True),
+            _make_secrets(),
+            session=session,
+        )
+        client_high.request_messages("s", [{"role": "user", "content": "1"}], remaining_deadline_seconds=10.0)
+        high_payload = session.calls[0]["json"]
+        self.assertEqual(high_payload["thinking"], {"type": "adaptive"})
+        self.assertEqual(high_payload["output_config"]["effort"], "high")
+        self.assertIn("format", high_payload["output_config"])
+
+        client_off = AIClient(
+            _make_settings(ai_effort=None, ai_thinking_adaptive=False),
+            _make_secrets(),
+            session=session,
+        )
+        client_off.request_messages("s", [{"role": "user", "content": "1"}], remaining_deadline_seconds=10.0)
+        off_payload = session.calls[1]["json"]
+        self.assertNotIn("thinking", off_payload)
+        self.assertNotIn("output_config", off_payload)
 
 
 if __name__ == "__main__":

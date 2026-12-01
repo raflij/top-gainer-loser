@@ -4,6 +4,9 @@
 /state.json
 /logs/
 /.instance.lock
+/analyzer_state.json
+/.analyzer-receiver-*.lock
+/scripts/ralph/.last-branch
 
 # Python bytecode and virtual environments.
 __pycache__/

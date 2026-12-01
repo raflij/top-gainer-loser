@@ -348,6 +348,8 @@ class _FakeTelegramSession:
         updates: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.sent_messages: List[Dict[str, Any]] = []
+        self.chat_actions: List[Dict[str, Any]] = []
+        self.post_calls: List[Dict[str, Any]] = []
         self.send_exception = send_exception
         self.get_updates_status = get_updates_status
         self.updates = updates or []
@@ -361,6 +363,10 @@ class _FakeTelegramSession:
         return _FakeHttpResponse(200, {"ok": True, "result": self.updates})
 
     def post(self, url: str, json: Any = None, timeout: Any = None) -> _FakeHttpResponse:
+        self.post_calls.append({"url": url, "json": dict(json or {})})
+        if urlparse(url).path.endswith("/sendChatAction"):
+            self.chat_actions.append({"url": url, "json": dict(json or {})})
+            return _FakeHttpResponse(200, {"ok": True, "result": True})
         if self.send_exception is not None:
             raise self.send_exception
         self._next_msg_id += 1
@@ -430,15 +436,21 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.long_symbol, "AAAUSDT")
         self.assertEqual(result.short_symbol, "VVVUSDT")
         self.assertIsNotNone(result.issuance_time)
-        self.assertEqual(len(tg_session.sent_messages), 1)
+        # Message 0 is the immediate progress notice, message 1 the signal report.
+        self.assertEqual(len(tg_session.sent_messages), 2)
 
-        sent = tg_session.sent_messages[0]["json"]
+        notice = tg_session.sent_messages[0]["json"]
+        self.assertEqual(notice["chat_id"], 999888)
+        self.assertEqual(notice["reply_parameters"], {"message_id": 42})
+        self.assertIn("Menganalisis laporan", notice["text"])
+
+        sent = tg_session.sent_messages[1]["json"]
         self.assertEqual(sent["chat_id"], 999888)
         self.assertEqual(sent["reply_parameters"], {"message_id": 42})
-        self.assertIn("Status Sinyal: LENGKAP (LONG & SHORT)", sent["text"])
+        self.assertIn("LENGKAP · LONG & SHORT", sent["text"])
         self.assertIn("AAAUSDT", sent["text"])
         self.assertIn("VVVUSDT", sent["text"])
-        self.assertIn("Pengungkapan Risiko (CROSS):", sent["text"])
+        self.assertIn("CATATAN RISIKO (CROSS):", sent["text"])
         self.assertNotIn(self.secrets.ai_api_key, sent["text"])
         self.assertNotIn(self.secrets.telegram_bot_token, sent["text"])
 
@@ -472,9 +484,9 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.ai_calls_made, 2)
         self.assertIsNone(result.long_symbol)
         self.assertEqual(result.short_symbol, "VVVUSDT")
-        sent_text = tg_session.sent_messages[0]["json"]["text"]
+        sent_text = tg_session.sent_messages[1]["json"]["text"]
         self.assertIn("PARSIAL", sent_text)
-        self.assertIn("[LONG] — TIDAK TERSEDIA", sent_text)
+        self.assertIn("LONG — TIDAK TERSEDIA", sent_text)
         self.assertIn("VVVUSDT", sent_text)
 
     def test_replacement_only_call_2_excludes_failed_symbol_and_locks_verified(self) -> None:
@@ -546,7 +558,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.ai_calls_made, 1)
         self.assertIsNone(result.long_symbol)
         self.assertEqual(result.short_symbol, "VVVUSDT")
-        self.assertIn("seluruh simbol grup strongest sudah dicoba", tg_session.sent_messages[0]["json"]["text"])
+        self.assertIn("seluruh simbol grup strongest sudah dicoba", tg_session.sent_messages[1]["json"]["text"])
 
     def test_deadline_expiry_blocks_stale_signal_and_sends_failure_notice(self) -> None:
         tg_session = _FakeTelegramSession()
@@ -568,8 +580,8 @@ class OrchestratorTests(unittest.TestCase):
 
         self.assertEqual(result.status, STATUS_SENT)
         self.assertIsNone(result.issuance_time)
-        self.assertEqual(len(tg_session.sent_messages), 1)
-        text = tg_session.sent_messages[0]["json"]["text"]
+        self.assertEqual(len(tg_session.sent_messages), 2)
+        text = tg_session.sent_messages[1]["json"]["text"]
         self.assertIn("TIDAK ADA SINYAL DITERBITKAN", text)
         self.assertIn("analysis_deadline_exceeded", text)
 
@@ -612,6 +624,88 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(second.status, "SKIPPED")
         self.assertEqual(second.ai_calls_made, 0)
         self.assertEqual(len(tg_session.sent_messages), 0)
+
+    def test_progress_notice_and_typing_indicator_precede_the_report(self) -> None:
+        tg_session = _FakeTelegramSession()
+        receiver = self._make_receiver(tg_session)
+        binance_session = _FakeBinanceSession()
+        ai_payload = json.dumps({"long": _valid_long_dict(), "short": _valid_short_dict()})
+        ai_session = _FakeAISession([_ai_envelope(ai_payload)])
+
+        result = process_authorized_message(
+            _make_authorized_message(1007),
+            settings=self.settings,
+            secrets=self.secrets,
+            receiver=receiver,
+            binance_session=binance_session,
+            ai_session=ai_session,
+            monotonic=_StepClock(100.0, 0.01),
+            utc_now=lambda: _REPORT_TIME_UTC + timedelta(seconds=65),
+        )
+
+        self.assertEqual(result.status, STATUS_SENT)
+        # The notice is sent before the report and carries the reply anchor.
+        self.assertEqual(len(tg_session.sent_messages), 2)
+        notice_text = tg_session.sent_messages[0]["json"]["text"]
+        self.assertIn("Menganalisis laporan", notice_text)
+        self.assertIn("Tahap:", notice_text)
+        self.assertEqual(tg_session.sent_messages[0]["json"]["reply_parameters"], {"message_id": 42})
+
+        # The typing indicator is posted to the same chat.
+        self.assertGreaterEqual(len(tg_session.chat_actions), 1)
+        action = tg_session.chat_actions[0]["json"]
+        self.assertEqual(action["chat_id"], 999888)
+        self.assertEqual(action["action"], "typing")
+
+        # The indicator stops before the report is delivered, so no stray
+        # typing action lands after the answer.
+        report_index = next(
+            index
+            for index, call in enumerate(tg_session.post_calls)
+            if call["url"].endswith("/sendMessage")
+            and "SCALPING FUTURES" in call["json"]["text"]
+        )
+        action_indices = [
+            index
+            for index, call in enumerate(tg_session.post_calls)
+            if call["url"].endswith("/sendChatAction")
+        ]
+        self.assertTrue(action_indices)
+        self.assertLess(max(action_indices), report_index)
+
+        # The courtesy notice never owns the terminal state.
+        rec = self.store.get_record(1007)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.status, STATUS_SENT)
+
+    def test_typing_indicator_failure_never_breaks_the_analysis(self) -> None:
+        tg_session = _FakeTelegramSession()
+        original_post = tg_session.post
+
+        def _post(url: str, json: Any = None, timeout: Any = None) -> _FakeHttpResponse:
+            if urlparse(url).path.endswith("/sendChatAction"):
+                raise requests.exceptions.ConnectionError("chat action unavailable")
+            return original_post(url, json=json, timeout=timeout)
+
+        tg_session.post = _post  # type: ignore[method-assign]
+        receiver = self._make_receiver(tg_session)
+        binance_session = _FakeBinanceSession()
+        ai_payload = json.dumps({"long": _valid_long_dict(), "short": _valid_short_dict()})
+        ai_session = _FakeAISession([_ai_envelope(ai_payload)])
+
+        result = process_authorized_message(
+            _make_authorized_message(1008),
+            settings=self.settings,
+            secrets=self.secrets,
+            receiver=receiver,
+            binance_session=binance_session,
+            ai_session=ai_session,
+            monotonic=_StepClock(100.0, 0.01),
+            utc_now=lambda: _REPORT_TIME_UTC + timedelta(seconds=65),
+        )
+
+        self.assertEqual(result.status, STATUS_SENT)
+        self.assertEqual(self.store.get_record(1008).status, STATUS_SENT)
 
     def test_receiver_coexistence_409_conflict_halts_cleanly(self) -> None:
         tg_session = _FakeTelegramSession(get_updates_status=409)

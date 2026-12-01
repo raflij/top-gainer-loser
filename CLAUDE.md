@@ -8,11 +8,14 @@ third-party dependency (`requests==2.34.2`), everything else standard library.
 No linter is configured. The gate is:
 
 ```
-python -m compileall -q main.py tests/test_main.py
+python -m compileall -q main.py analyzer tests
 python -m unittest discover -s tests
 ```
 
-Tests live in `tests/test_main.py` and must never contact Binance or Telegram.
+Tests live in `tests/test_main.py` and the `tests/test_analyzer_*.py` family
+and must never contact Binance or Telegram. `tests/test_main.py` waits on an
+hour boundary in one case, so a full discovery run needs more than the default
+command timeout.
 
 ## Layout
 
@@ -236,6 +239,40 @@ cancelled round, failed delivery, or unconfirmed outcome. The routine loop
 continues after a cancelled round and waits out an active persisted 429
 wait before resuming at the first UTC hour boundary not earlier than the
 deadline.
+
+## AI analyzer
+
+`analyzer/` is a second program: it reads the monitor report that the user
+forwards to the Telegram bot, analyzes it, and replies with a signal. It is
+read-only, uses public market data only, and never places an order.
+
+- `analyzer/report_builder.py` renders the plain-text Telegram message. The
+  layout is icon-led: every semantic role has one `_ICON_*` constant, so the
+  whole visual vocabulary changes in one place. The report stays plain text
+  with no `parse_mode`, stays at or below `TELEGRAM_MAX_CHARS` per message, and
+  keeps the deterministic two-message split at the SHORT candidate boundary.
+- The times in the analyzer report are WIB. `format_wib_date()`,
+  `format_wib_time()`, and `format_wib_datetime()` read the fixed
+  `main.INDONESIAN_MONTH_NAMES` mapping, never the operating-system locale.
+- `analyzer/telegram_receiver.py` owns the Telegram side. `send_reply()` posts
+  a message without touching the state, and `deliver_reply()` is the only path
+  that owns a terminal transition of the `RECEIVED -> PROCESSING -> SENT |
+  FAILED | DELIVERY_UNKNOWN` machine.
+- The progress notice and the typing indicator are courtesies. Neither owns a
+  state transition, and every failure of either is swallowed. The indicator
+  stops before the report is delivered, so no typing action lands after the
+  answer.
+- `analyzer/settings.py` holds `ai_effort` (`low`, `medium`, `high`, `xhigh`,
+  `max`, or `null`) and `ai_thinking_adaptive`. The client sends them as
+  `output_config.effort` and `thinking: {type: "adaptive"}`.
+- The free-text `reason` strings quote the payload numbers verbatim. The
+  system prompt forbids the comma-as-decimal-separator rewrite that turned
+  `-27.867` into `-27,867%`, so a percentage in a reason always keeps the dot
+  of `price_change_percent_24h`.
+- The analyzer prompt carries the whole market snapshot, so the answer budget
+  must also cover the reasoning tokens of the adaptive mode. `ai_max_tokens`
+  defaults to 8192; a 4096 budget truncates the answer at the `high` effort
+  level and the round fails with `ai_max_tokens_truncated`.
 
 ## Testing tips
 
