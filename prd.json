@@ -20,7 +20,7 @@
         "Unit tests cover settings validation including bool-as-int rejection and the 1..7 log-retention bound, the empty excluded-assets gate, the Python version guard, and path resolution; python -m unittest discover -s tests passes."
       ],
       "priority": 1,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD Project Structure, Configuration Reference 5.1 and 5.3, FR-37 to FR-40 and FR-46."
     },
     {

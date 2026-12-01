@@ -3,3 +3,26 @@ Started: 2026-12-01
 ---
 Spec audit completed: PRD and execution backlog aligned and revised. Application implementation and runtime/platform tests have not started; no implementation files were included in the source archive.
 Spec audit v2 completed: deep audit of PRD and prd.json found 26 issues (6 high, 14 medium, 6 low), documented in tasks/audit-prd-binance-futures-market-monitor.md. PRD revised and backlog restructured from 13 to 16 dependency-ordered tasks (TASK-001 to TASK-016); all passes remain false. Implementation, live Binance/Telegram smoke test (including closeTime vs serverTime), and Windows/Ubuntu platform tests have not started.
+
+## Codebase Patterns
+- All project paths resolve from `main.BASE_DIR` (the folder holding `main.py`) via the `project_path()` helper, so nothing depends on the current working directory.
+- Exit codes live in one place in `main.py` (`EXIT_CODE_SUCCESS`, `EXIT_CODE_RUNTIME_FAILURE`, `EXIT_CODE_INVALID_CONFIGURATION`, `EXIT_CODE_BINANCE_418_HALT`). Never hard-code numeric exit codes elsewhere.
+- Configuration problems raise `main.ConfigurationError`; the caller maps that to exit code 2. Validation never prints a secret value.
+- Booleans are rejected wherever an integer is expected (`isinstance(value, bool)` check before the `int` check). Apply the same guard to every future numeric setting and field.
+- Monetary and threshold values are parsed with `decimal.Decimal` from integers or strings only; a JSON float is rejected outright.
+- The source PRD is `tasks/prd-binance-futures-market-monitor.md` (Indonesian). `prd.json` in the repo root is the Ralph backlog and is the only file whose `passes` flags get updated.
+- Tests live in `tests/test_main.py` and are run with `python -m unittest discover -s tests` from the repository root.
+- The Windows Task Scheduler definition must stay UTF-16 with an `encoding="UTF-16"` XML declaration; `xml.etree` refuses to parse it otherwise.
+
+## 2026-12-01 - TASK-001
+- Implemented the project scaffold and settings validation: `main.py` (version guard, argument parsing, settings loader with full type and range validation, path resolution, exit-code constants, fixed program constants), `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt` (pins only `requests==2.34.2`), `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, and `tests/test_main.py` with 50 passing tests.
+- The shipped `settings.json` carries the documented initial values and an empty `excluded_assets` list, so the program deliberately refuses to run with exit code 2 until the owner populates the reviewed exclusion list.
+- The monitoring pipeline, Telegram delivery, and the full deployment runbook are not part of this task; the README states the current scope.
+- Files changed: `main.py`, `settings.json`, `secrets.example.json`, `state.example.json`, `requirements.txt`, `.gitignore`, `README.md`, `deploy/binance-market-monitor.service`, `deploy/binance-market-monitor-task.xml`, `tests/test_main.py`, `prd.json`, `progress.txt`.
+- **Learnings for future iterations:**
+  - Patterns discovered: `main.Settings` is a frozen dataclass produced only by `load_settings()`, so every downstream task can rely on validated, typed values. `validate_excluded_assets()` is reusable for the empty-list gate that applies to both routine and `--once` runs.
+  - Gotchas encountered: a JSON float for `min_quote_volume_usdt` must be rejected before `Decimal()` conversion, and the positivity check has to happen after parsing because `Decimal(0)` is falsy but valid. `xml.etree.ElementTree` rejects the task XML unless it is genuinely UTF-16 encoded, matching the `encoding="UTF-16"` declaration.
+  - Useful context: the "missing/malformed/invalid settings exit with code 2 before any Binance request" rule is enforced in `main()`; later tasks must not reorder startup so that a network call precedes settings validation.
+  - `main.main()` currently returns exit code 1 after successful validation because the pipeline does not exist yet; TASK-004 replaces this with the real startup sequence and exit-code mapping.
+  - No linter is configured in this repository. Quality gate is `python -m unittest discover -s tests` plus `python -m compileall`.
+---
