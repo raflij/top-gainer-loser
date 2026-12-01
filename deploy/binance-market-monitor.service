@@ -1,0 +1,25 @@
+[Unit]
+Description=Binance Futures Market Monitor
+Wants=network-online.target
+After=network-online.target
+
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Type=simple
+
+User=binance-monitor
+Group=binance-monitor
+
+WorkingDirectory=/opt/binance-market-monitor
+
+ExecStart=/opt/binance-market-monitor/.venv/bin/python /opt/binance-market-monitor/main.py
+
+Restart=on-failure
+RestartSec=300
+
+RestartPreventExitStatus=2 78
+
+[Install]
+WantedBy=multi-user.target

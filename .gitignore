@@ -1,0 +1,18 @@
+# Runtime files. These hold secrets, operational state, activity logs, and the
+# single-instance lock. They are created locally and never distributed.
+/secrets.json
+/state.json
+/logs/
+/.instance.lock
+
+# Python bytecode and virtual environments.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor and operating system noise.
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

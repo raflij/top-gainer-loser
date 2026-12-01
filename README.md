@@ -1,0 +1,102 @@
+# Binance Futures Market Monitor
+
+A text-based monitoring program for Binance USDⓈ-M USDT-margined perpetual
+contracts. Once per UTC hour it reads the official Binance market summary,
+ranks the five strongest and the five weakest 24-hour percentage movers, and
+publishes one plain-text report to a Telegram destination.
+
+The program is strictly read-only. It uses only public market-data endpoints,
+holds no Binance account credentials, performs no trading, and stores no market
+data.
+
+## How a monitoring round works
+
+Each round uses exactly three Binance requests:
+
+| Purpose | Endpoint | Request weight |
+| --- | --- | --- |
+| Official server time | `/fapi/v1/time` | 1 |
+| Contract catalogue | `/fapi/v1/exchangeInfo` | 1 |
+| Full 24-hour summary | `/fapi/v1/ticker/24hr` | 40 |
+
+The reviewed reference total is 42 weight units per round.
+
+Only perpetual contracts that are trading, quoted in USDT, margined in USDT,
+and not covered by the owner's exclusion list can reach the ranking. A pair
+must also trade at least the configured minimum 24-hour quote volume and carry
+a market summary that is not older than the configured freshness limit.
+
+The report states that the ranking describes the last 24 hours of price change
+and is not a prediction of future price direction.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `main.py` | The single program: checks, filtering, ranking, reporting, and scheduling. |
+| `settings.json` | Program settings. Holds no secrets. |
+| `secrets.example.json` | Example Telegram keys and delivery destination. Contains placeholders only. |
+| `state.example.json` | Example structure of the Binance restriction state. Contains initial values only. |
+| `requirements.txt` | The single pinned third-party HTTP client. Everything else uses the Python standard library. |
+| `.gitignore` | Keeps runtime secrets, state, logs, and the instance lock out of version control. |
+| `deploy/` | Service definitions for Windows Task Scheduler and Ubuntu systemd. |
+| `tests/` | Tests that use only the Python standard library test facilities. |
+
+Four items exist only on a running installation and are never distributed or
+committed: the Telegram secrets file, the runtime state file, the activity log
+folder, and the single-instance lock file.
+
+The service account needs write permission on the project folder itself, not
+only on the state file, because state is replaced atomically through a
+temporary file created in the same folder.
+
+## Configuration reference
+
+`settings.json` holds the settings below. Every key is required; an invalid,
+incomplete, or empty file stops the program before any Binance request.
+
+| Setting | Initial value | Meaning |
+| --- | --- | --- |
+| `check_interval_minutes` | `60` | Checks run on every UTC hour boundary. |
+| `time_reference` | `"utc"` | The fixed time reference. |
+| `min_quote_volume_usdt` | `20000000` | Minimum 24-hour traded value. |
+| `request_timeout_seconds` | `15` | Wait limit applied to every outbound request. |
+| `max_retries` | `3` | Maximum Telegram retries after the first attempt. |
+| `retry_delays_seconds` | `[5, 10, 20]` | Waits between Telegram retries. |
+| `max_data_age_minutes` | `5` | Freshness limit for the market summary. |
+| `log_retention_files` | `7` | One active log file plus six archives. |
+| `excluded_assets` | empty list | Base assets excluded from the ranking. |
+
+Some values are deliberately not configurable: the number of strongest and
+weakest contracts, the minimum number of ranked pairs, the maximum Telegram
+message length, the forward clock tolerance, and the startup resynchronisation
+interval are fixed program constants.
+
+### The exclusion list is a gate
+
+`excluded_assets` must be a non-empty list of unique, uppercase asset codes.
+The shipped file carries an empty list on purpose: the program refuses to run
+until the owner reviews the active USDT perpetual contract list and records
+the relevant stablecoins. The program checks the shape of the list only. The
+review itself is the owner's decision.
+
+## Requirements
+
+* Python 3.10 or newer. Older interpreters are rejected with exit code 2.
+* One third-party HTTP client, pinned in `requirements.txt`. No Binance SDK and
+  no second HTTP client.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Successful single run or clean shutdown. |
+| 1 | General runtime failure. |
+| 2 | Invalid settings, secrets, or required state. |
+| 78 | Local halt after an HTTP 418 response from Binance. |
+
+## Project status
+
+The program structure, settings validation, and runtime prerequisites described
+here are in place. The monitoring pipeline, Telegram delivery, and deployment
+runbook are delivered by the remaining scheduled work items.

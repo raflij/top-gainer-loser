@@ -1,0 +1,11 @@
+{
+  "check_interval_minutes": 60,
+  "time_reference": "utc",
+  "min_quote_volume_usdt": 20000000,
+  "request_timeout_seconds": 15,
+  "max_retries": 3,
+  "retry_delays_seconds": [5, 10, 20],
+  "max_data_age_minutes": 5,
+  "log_retention_files": 7,
+  "excluded_assets": []
+}
