@@ -2208,6 +2208,166 @@ def build_report(
 LOCK_BYTE_COUNT = 1
 
 
+# Telegram delivery
+# ---------------------------------------------------------------------------
+
+# The address of the Telegram delivery endpoint. The bot token is appended
+# at the call site and is never part of this constant, so it can never be
+# printed or copied out of the secrets.
+TELEGRAM_BASE_URL = "https://api.telegram.org"
+
+
+# The outcomes of a delivery attempt. A send that was only started is never
+# recorded as delivered; delivery is recorded only when Telegram confirms it
+# in its JSON answer.
+DELIVERY_DELIVERED = "DELIVERED"
+DELIVERY_REJECTED_RETRYABLE = "REJECTED_RETRYABLE"
+DELIVERY_REJECTED_PERMANENT = "REJECTED_PERMANENT"
+DELIVERY_NOT_SENT = "NOT_SENT"
+DELIVERY_UNCONFIRMED = "UNCONFIRMED"
+
+
+def _telegram_retry_after(payload: Any) -> Optional[int]:
+    """Return the seconds in a valid Telegram ``retry_after``.
+
+    Telegram sends the value of ``parameters.retry_after`` as a number. Only a
+    positive integer or a positive integer string is accepted; anything else
+    keeps the stored delay empty so the program invents no wait of its own.
+    A bool is never a delay here for the same reason as every other numeric
+    field of this program.
+    """
+    if not isinstance(payload, dict):
+        return None
+    parameters = payload.get("parameters")
+    value = None if not isinstance(parameters, dict) else parameters.get("retry_after")
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        seconds = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        seconds = int(text)
+    else:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _telegram_rejection_reason(payload: Any) -> str:
+    """Return a stable reason for a confirmed client rejection of the send.
+
+    The reason is derived only from the ``description`` of the Telegram
+    answer, reduced to a known set of lowercase words, so it never carries
+    the request address or any raw answer text into the log.
+    """
+    text = ""
+    if isinstance(payload, dict):
+        description = payload.get("description")
+        if isinstance(description, str):
+            text = " ".join(description.lower().split())
+    if "chat" in text and ("not found" in text or "chat id" in text):
+        return "chat_not_found"
+    if "blocked" in text or "chat blocked" in text:
+        return "bot_blocked"
+    if "token" in text or "unauthorized" in text or "auth" in text:
+        return "unauthorized"
+    return "bad_request"
+
+
+def classify_telegram_answer(response: Any) -> Tuple[str, Optional[int]]:
+    """Classify one Telegram answer that could be read completely.
+
+    A delivered send needs an HTTP success whose JSON body carries
+    ``ok=True`` and a returned ``result`` object. A confirmed HTTP 429 with
+    ``ok=False`` is a temporary rejection whose optional ``retry_after`` is
+    returned. Every other confirmed client rejection is permanent and is
+    never retried. A body that is not usable JSON yields an unconfirmed
+    result so it can never be recorded as delivered.
+    """
+    status = getattr(response, "status_code", None)
+    if not isinstance(status, int):
+        return DELIVERY_UNCONFIRMED, "answer_invalid"
+    try:
+        payload = response.json()
+    except (ValueError, AttributeError, TypeError):
+        return DELIVERY_UNCONFIRMED, "answer_not_json"
+    if not isinstance(payload, dict):
+        return DELIVERY_UNCONFIRMED, "answer_invalid"
+    ok = payload.get("ok")
+    if isinstance(ok, bool) and ok and status in (200, 201, 202, 203, 204):
+        result = payload.get("result")
+        if isinstance(result, dict):
+            return DELIVERY_DELIVERED, None
+        return DELIVERY_UNCONFIRMED, "success_without_result"
+    if status == 429:
+        return DELIVERY_REJECTED_RETRYABLE, _telegram_retry_after(payload)
+    if isinstance(status, int) and 400 <= status < 500:
+        return DELIVERY_REJECTED_PERMANENT, _telegram_rejection_reason(payload)
+    if isinstance(status, int) and 500 <= status < 600:
+        return DELIVERY_UNCONFIRMED, "server_error"
+    return DELIVERY_UNCONFIRMED, "answer_invalid"
+
+
+def send_telegram_report(
+    text: str,
+    settings: Settings,
+    secrets: Secrets,
+    events: "MonitorLogger",
+    session: Any = None,
+) -> str:
+    """Send one report to Telegram and return the outcome of the attempt.
+
+    The send uses only the chat id and the message text, and it bounds the
+    wait with the configured request timeout. Every outcome is recorded by
+    the events logger with a sanitized reason; the attempt is never recorded
+    as delivered by starting it. The returned string is one of the
+    ``DELIVERY_*`` constants of this module.
+
+    The request address carries the bot token, so the address itself is
+    never written to the log; only the stable outcome words and the masked
+    exception class reach the events logger.
+    """
+    base = session if session is not None else requests
+    url = "%s/bot%s/sendMessage" % (TELEGRAM_BASE_URL, secrets.telegram_bot_token)
+    try:
+        response = base.post(
+            url,
+            json={"chat_id": secrets.telegram_chat_id, "text": text},
+            timeout=settings.request_timeout_seconds,
+        )
+    except requests.exceptions.ConnectTimeout as exc:
+        # No connection was established, so the message was not transmitted
+        # to Telegram. The only safe record for this outcome is that nothing
+        # was sent.
+        events.error("telegram send", exc)
+        events.send_outcome(DELIVERY_NOT_SENT, "reason=connect_timeout")
+        return DELIVERY_NOT_SENT
+    except requests.exceptions.Timeout as exc:
+        # A read timeout means the message may already have reached Telegram,
+        # so the attempt is not proven untransmitted.
+        events.error("telegram send", exc)
+        events.send_outcome(DELIVERY_UNCONFIRMED, "reason=read_timeout")
+        return DELIVERY_UNCONFIRMED
+    except requests.exceptions.ConnectionError as exc:
+        # A reset or a generic connection failure cannot be proven not to have
+        # transmitted the message, so it is recorded as unconfirmed.
+        events.error("telegram send", exc)
+        events.send_outcome(DELIVERY_UNCONFIRMED, "reason=connection_error")
+        return DELIVERY_UNCONFIRMED
+    except requests.exceptions.RequestException as exc:
+        events.error("telegram send", exc)
+        events.send_outcome(DELIVERY_UNCONFIRMED, "reason=request_failed")
+        return DELIVERY_UNCONFIRMED
+
+    outcome, reason = classify_telegram_answer(response)
+    detail = "reason=%s" % reason
+    if outcome == DELIVERY_REJECTED_RETRYABLE and reason is not None:
+        detail += " retry_after=%d" % reason
+    events.send_outcome(outcome, detail)
+    return outcome
+
+
 class InstanceLockError(Exception):
     """Raised when the single-instance lock cannot be taken."""
 
@@ -2516,7 +2676,9 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
         len(report), format_report_timestamp(reference_time)
     )
 
-    # ponytail: the delivery lands with the later work item.
+    # ponytail: the delivery and the exit-code mapping of each outcome land
+    # with the pipeline task; the round stops here so the routine mode still
+    # returns to the next hour boundary.
     context.events.info(
         "round pipeline unavailable",
         "mode=%s market_rows=%d candidates=%d"

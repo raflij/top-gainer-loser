@@ -4699,5 +4699,200 @@ class ReportInTheRoundTests(unittest.TestCase):
         self.assertNotIn("report built", content)
 
 
+class TelegramPostSession:
+    """A stand-in for a requests session that records its POST calls."""
+
+    def __init__(self):
+        self.calls = []
+        self.results = []
+
+    def add(self, answer):
+        self.results.append(answer)
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append({"url": url, "json": json, "timeout": timeout})
+        if not self.results:
+            raise AssertionError("no answer was prepared for %s" % url)
+        answer = self.results.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class TelegramDeliveryTests(unittest.TestCase):
+    """The Telegram send records delivery only when Telegram confirms it."""
+
+    BOT_TOKEN = "123456789:AAH0aVeryLongTokenValue_0123456789"
+    CHAT_ID = "-1001234567890"
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = Path(self._directory.name)
+        self.addCleanup(self._directory.cleanup)
+
+        self.settings = main.Settings(
+            check_interval_minutes=60,
+            time_reference="utc",
+            min_quote_volume_usdt=main.Decimal(20000000),
+            request_timeout_seconds=15,
+            max_retries=3,
+            retry_delays_seconds=(5, 10, 20),
+            max_data_age_minutes=5,
+            log_retention_files=7,
+            excluded_assets=("USDC",),
+        )
+        self.secrets = main.Secrets(
+            telegram_bot_token=self.BOT_TOKEN, telegram_chat_id=self.CHAT_ID
+        )
+        self.log_directory = self.directory / "logs"
+        self.setup = main.configure_logging(
+            self.settings, self.secrets, self.log_directory, console=False
+        )
+        self.addCleanup(self.remove_handlers)
+
+    def remove_handlers(self):
+        for handler in list(logging.getLogger().handlers):
+            if getattr(handler, "binance_monitor_handler", False):
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+
+    def log_content(self):
+        path = self.log_directory / main.LOG_FILE_NAME
+        if not path.exists():
+            return ""
+        return path.read_text(encoding="utf-8")
+
+    def send(self, session):
+        return main.send_telegram_report(
+            "test report", self.settings, self.secrets, self.setup.events, session=session
+        )
+
+    def assert_post_call(self, session):
+        assert len(session.calls) == 1
+        call = session.calls[0]
+        self.assertEqual(
+            call["url"], "https://api.telegram.org/bot%s/sendMessage" % self.BOT_TOKEN
+        )
+        self.assertEqual(
+            call["json"], {"chat_id": self.CHAT_ID, "text": "test report"}
+        )
+        self.assertEqual(call["timeout"], self.settings.request_timeout_seconds)
+
+    def test_delivered(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(200, {"ok": True, "result": {"message_id": 1}}))
+        self.assertEqual(self.send(session), main.DELIVERY_DELIVERED)
+        self.assert_post_call(session)
+        self.assertIn("DELIVERED", self.log_content())
+
+    def test_malformed_success_is_unconfirmed(self):
+        for payload in (
+            {"ok": True},
+            {"ok": True, "result": None},
+            {"ok": "true", "result": {}},
+            {"ok": True, "result": "sent"},
+        ):
+            session = TelegramPostSession()
+            session.add(FakeResponse(200, payload))
+            self.assertEqual(self.send(session), main.DELIVERY_UNCONFIRMED, payload)
+            self.assertIn("UNCONFIRMED", self.log_content())
+
+    def test_http_429_with_retry_after(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(429, {"ok": False, "parameters": {"retry_after": 30}}))
+        self.assertEqual(self.send(session), main.DELIVERY_REJECTED_RETRYABLE)
+        content = self.log_content()
+        self.assertIn("REJECTED_RETRYABLE", content)
+        self.assertIn("retry_after=30", content)
+
+    def test_http_429_without_retry_after(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(429, {"ok": False, "error_code": 429}))
+        self.assertEqual(self.send(session), main.DELIVERY_REJECTED_RETRYABLE)
+        content = self.log_content()
+        self.assertIn("REJECTED_RETRYABLE", content)
+        self.assertNotIn("retry_after=", content)
+
+    def test_http_429_with_invalid_retry_after(self):
+        for value in (None, 0, -5, 2.5, "soon", True, [30]):
+            session = TelegramPostSession()
+            session.add(FakeResponse(429, {"ok": False, "parameters": {"retry_after": value}}))
+            self.assertEqual(self.send(session), main.DELIVERY_REJECTED_RETRYABLE, value)
+            self.assertNotIn("retry_after=", self.log_content())
+
+    def test_wrong_token_is_permanent(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(401, {"ok": False, "description": "Unauthorized"}))
+        self.assertEqual(self.send(session), main.DELIVERY_REJECTED_PERMANENT)
+        self.assertIn("unauthorized", self.log_content())
+
+    def test_unknown_chat_id_is_permanent(self):
+        session = TelegramPostSession()
+        session.add(
+            FakeResponse(400, {"ok": False, "description": "Bad Request: chat not found"})
+        )
+        self.assertEqual(self.send(session), main.DELIVERY_REJECTED_PERMANENT)
+        self.assertIn("chat_not_found", self.log_content())
+
+    def test_blocked_bot_is_permanent(self):
+        session = TelegramPostSession()
+        session.add(
+            FakeResponse(
+                403, {"ok": False, "description": "Forbidden: bot was blocked by the user"}
+            )
+        )
+        self.assertEqual(self.send(session), main.DELIVERY_REJECTED_PERMANENT)
+        self.assertIn("bot_blocked", self.log_content())
+
+    def test_bad_request_is_permanent(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(400, {"ok": False, "description": "Bad Request"}))
+        self.assertEqual(self.send(session), main.DELIVERY_REJECTED_PERMANENT)
+
+    def test_connect_timeout_is_not_sent(self):
+        import requests
+
+        session = TelegramPostSession()
+        session.add(requests.exceptions.ConnectTimeout())
+        self.assertEqual(self.send(session), main.DELIVERY_NOT_SENT)
+        self.assertIn("NOT_SENT", self.log_content())
+        self.assertIn("ConnectTimeout", self.log_content())
+
+    def test_read_timeout_is_unconfirmed(self):
+        import requests
+
+        session = TelegramPostSession()
+        session.add(requests.exceptions.ReadTimeout())
+        self.assertEqual(self.send(session), main.DELIVERY_UNCONFIRMED)
+        self.assertIn("UNCONFIRMED", self.log_content())
+
+    def test_reset_after_transmission_is_unconfirmed(self):
+        import requests
+
+        session = TelegramPostSession()
+        session.add(requests.exceptions.ConnectionError("Connection reset by peer"))
+        self.assertEqual(self.send(session), main.DELIVERY_UNCONFIRMED)
+        self.assertIn("UNCONFIRMED", self.log_content())
+
+    def test_server_error_is_unconfirmed(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(503, {"ok": False, "description": "Service Unavailable"}))
+        self.assertEqual(self.send(session), main.DELIVERY_UNCONFIRMED)
+
+    def test_non_json_answer_is_unconfirmed(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(200, body="not json"))
+        self.assertEqual(self.send(session), main.DELIVERY_UNCONFIRMED)
+
+    def test_no_secret_in_logs(self):
+        session = TelegramPostSession()
+        session.add(FakeResponse(429, {"ok": False, "parameters": {"retry_after": 30}}))
+        self.send(session)
+        content = self.log_content()
+        self.assertNotIn(self.BOT_TOKEN, content)
+        self.assertNotIn(self.CHAT_ID, content)
+        self.assertNotIn("api.telegram.org", content)
+
+
 if __name__ == "__main__":
     unittest.main()

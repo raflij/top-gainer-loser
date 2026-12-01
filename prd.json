@@ -234,7 +234,7 @@
         "Unit tests simulate success, malformed success, 429 with and without retry_after, wrong token, wrong chat_id, connect timeout, read timeout, reset after transmission, 5xx, and non-JSON responses; tests pass."
       ],
       "priority": 13,
-      "passes": false,
+      "passes": true,
       "notes": "Implements PRD US-008 (delivery confirmation) and the classification half of US-009; supports FR-21, FR-22, FR-25."
     },
     {
