@@ -222,9 +222,9 @@ def load_settings(path: Path) -> Settings:
     check_interval_minutes = _require_integer(
         document["check_interval_minutes"], "check_interval_minutes"
     )
-    if check_interval_minutes != 60:
+    if check_interval_minutes not in (30, 60):
         raise ConfigurationError(
-            "setting 'check_interval_minutes' must be 60 (hourly UTC checks)"
+            "setting 'check_interval_minutes' must be 30 or 60 (checks at minute 0 and 30)"
         )
 
     time_reference = document["time_reference"]
@@ -1337,14 +1337,15 @@ def fetch_server_time(client: BinanceClient) -> BinanceTime:
     )
 
 
-def next_hour_boundary(estimate_ms: int) -> int:
-    """Return the first UTC hour boundary strictly after the estimate.
+def next_interval_boundary(estimate_ms: int, interval_minutes: int = 30) -> int:
+    """Return the first boundary of the given interval strictly after the estimate.
 
-    A moment that lies exactly on a boundary belongs to the hour that just
-    ended, so the next boundary is the following one.
+    A moment that lies exactly on a boundary belongs to the interval that just
+    ended, so the next boundary is the following one. With a 30-minute interval
+    the boundaries fall at minute 0 and minute 30 of every hour.
     """
-    hour_ms = 3600 * 1000
-    return (estimate_ms // hour_ms + 1) * hour_ms
+    interval_ms = interval_minutes * 60 * 1000
+    return (estimate_ms // interval_ms + 1) * interval_ms
 
 
 def boundary_datetime(boundary_ms: int) -> datetime:
@@ -1371,7 +1372,7 @@ class BinanceTimeScheduler:
 
     def next_boundary_ms(self, current: BinanceTime) -> int:
         """Return the first hour boundary strictly after the current estimate."""
-        return next_hour_boundary(self.estimate_ms(current))
+        return next_interval_boundary(self.estimate_ms(current), 30)
 
     def synchronize(self) -> BinanceTime:
         """Read the official time at startup and compute the first boundary.
@@ -2470,7 +2471,7 @@ def deliver_telegram_report(
     maximum_retries = min(settings.max_retries, len(delays))
     counter = monotonic if monotonic is not None else time.monotonic
     wait = sleep if sleep is not None else time.sleep
-    next_boundary_ms = next_hour_boundary(estimate_ms)
+    next_boundary_ms = next_interval_boundary(estimate_ms, 30)
 
     attempts = 0
     while True:
@@ -2916,6 +2917,8 @@ def build_round_report(
         )
         return EXIT_CODE_RUNTIME_FAILURE, None, None
 
+    context.events.snapshot_freshness(freshness)
+
     try:
         ranking = rank_candidates(candidates)
     except RankingError as error:
@@ -2925,6 +2928,9 @@ def build_round_report(
             "reason=%s" % error.reason,
         )
         return EXIT_CODE_RUNTIME_FAILURE, None, None
+
+    context.events.ranked_results("strongest", [_ranked_entry(c) for c in ranking.strongest])
+    context.events.ranked_results("weakest", [_ranked_entry(c) for c in ranking.weakest])
 
     try:
         report_text = build_report(ranking, reference_time)

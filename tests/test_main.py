@@ -130,10 +130,16 @@ class SettingsValidationTests(unittest.TestCase):
         with self.assertRaises(main.ConfigurationError):
             main.load_settings(path)
 
-    def test_check_interval_must_be_sixty(self):
-        path = write_settings(self.directory, overrides={"check_interval_minutes": 30})
-        with self.assertRaises(main.ConfigurationError):
-            main.load_settings(path)
+    def test_check_interval_must_be_thirty_or_sixty(self):
+        for value in (15, 45, 90):
+            with self.subTest(value=value):
+                path = write_settings(self.directory, overrides={"check_interval_minutes": value})
+                with self.assertRaises(main.ConfigurationError):
+                    main.load_settings(path)
+        for value in (30, 60):
+            with self.subTest(value=value):
+                path = write_settings(self.directory, overrides={"check_interval_minutes": value})
+                main.load_settings(path)
 
     def test_max_retries_range(self):
         for value in (-1, 4):
@@ -201,11 +207,10 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertEqual(document["retry_delays_seconds"], [5, 10, 20])
         self.assertEqual(document["max_data_age_minutes"], 5)
         self.assertEqual(document["log_retention_files"], 7)
-        self.assertEqual(document["excluded_assets"], [])
+        self.assertEqual(document["excluded_assets"], ["USDC", "STABLE"])
 
-    def test_shipped_settings_file_is_rejected_because_exclusions_are_empty(self):
-        with self.assertRaises(main.ConfigurationError):
-            main.load_default_settings()
+    def test_shipped_settings_file_loads_cleanly(self):
+        main.load_default_settings()
 
 
 class ExcludedAssetsGateTests(unittest.TestCase):
@@ -2396,31 +2401,32 @@ class ServerTimeTests(unittest.TestCase):
         self.assertEqual(moment, datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc))
 
 
-class HourBoundaryTests(unittest.TestCase):
-    """The next target is the first hour boundary strictly after the estimate."""
+class IntervalBoundaryTests(unittest.TestCase):
+    """The next target is the first 30-minute interval boundary strictly after the estimate."""
 
-    def test_the_boundary_after_a_moment_inside_an_hour(self):
+    def test_the_boundary_after_a_moment_inside_a_half_hour(self):
+        # 2026-12-01 10:00 UTC = 1796119200000 ms; next 30-min boundary = 10:30
         self.assertEqual(
-            main.next_hour_boundary(1796119200000), 1796122800000
+            main.next_interval_boundary(1796119200000), 1796121000000
         )
 
-    def test_a_moment_exactly_on_a_boundary_belongs_to_the_hour_that_ended(self):
-        boundary = main.next_hour_boundary(1796119200000)
-        self.assertEqual(main.next_hour_boundary(boundary), boundary + 3600000)
+    def test_a_moment_exactly_on_a_boundary_belongs_to_the_interval_that_ended(self):
+        boundary = main.next_interval_boundary(1796119200000)
+        self.assertEqual(main.next_interval_boundary(boundary), boundary + 1800000)
 
-    def test_a_moment_one_millisecond_after_a_boundary_moves_to_the_next_hour(self):
-        boundary = main.next_hour_boundary(1796119200000)
+    def test_a_moment_one_millisecond_after_a_boundary_moves_to_the_next_interval(self):
+        boundary = main.next_interval_boundary(1796119200000)
         self.assertEqual(
-            main.next_hour_boundary(boundary + 1), boundary + 3600000
+            main.next_interval_boundary(boundary + 1), boundary + 1800000
         )
 
     def test_a_moment_one_millisecond_before_a_boundary_keeps_that_boundary(self):
-        boundary = main.next_hour_boundary(1796119200000)
-        self.assertEqual(main.next_hour_boundary(boundary - 1), boundary)
+        boundary = main.next_interval_boundary(1796119200000)
+        self.assertEqual(main.next_interval_boundary(boundary - 1), boundary)
 
     def test_the_boundary_is_rendered_in_utc(self):
-        moment = main.boundary_datetime(1796122800000)
-        self.assertEqual(moment, datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc))
+        moment = main.boundary_datetime(1796121000000)
+        self.assertEqual(moment, datetime(2026, 12, 1, 10, 30, tzinfo=timezone.utc))
         self.assertEqual(moment.tzinfo, timezone.utc)
 
 
@@ -2496,18 +2502,18 @@ class ScheduleTests(unittest.TestCase):
         boundary = scheduler.next_boundary_ms(current)
         scheduler.wait_for_boundary(boundary, current)
         self.assertEqual(len(self.clock.slept), 1)
-        self.assertAlmostEqual(self.clock.slept[0], 3600.0, places=3)
+        self.assertAlmostEqual(self.clock.slept[0], 1800.0, places=3)
 
     def test_an_early_wake_waits_the_remainder_and_checks_again(self):
         scheduler, client = self.scheduler()
         current = main.fetch_server_time(client)
         boundary = scheduler.next_boundary_ms(current)
-        # The first sleep ends half an hour before the boundary, so the
+        # The first sleep ends 15 minutes before the boundary, so the
         # remainder is waited out and the official time is read again.
-        self.clock.actual_sleeps = [1800.0]
+        self.clock.actual_sleeps = [900.0]
         fresh = scheduler.wait_for_boundary(boundary, current)
         self.assertEqual(len(self.clock.slept), 2)
-        self.assertAlmostEqual(self.clock.slept[1], 1800.0, places=3)
+        self.assertAlmostEqual(self.clock.slept[1], 900.0, places=3)
         self.assertGreaterEqual(fresh.estimate_ms(client.monotonic()), boundary)
 
     def test_a_late_wake_runs_exactly_one_round_without_waiting(self):
@@ -2521,21 +2527,21 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(self.clock.slept, [])
         self.assertGreaterEqual(fresh.estimate_ms(client.monotonic()), boundary)
 
-    def test_a_slow_round_does_not_shift_the_hourly_schedule(self):
+    def test_a_slow_round_does_not_shift_the_schedule(self):
         scheduler, client = self.scheduler()
         current = main.fetch_server_time(client)
         # The round overran the boundary it started in.
-        client.sleep(3700.0)
+        client.sleep(1900.0)
         boundary = scheduler.next_boundary_ms(current)
-        self.assertEqual(boundary, 1796126400000)
+        self.assertEqual(boundary, 1796122800000)
 
     def test_a_missed_boundary_is_skipped_and_never_replayed(self):
         scheduler, client = self.scheduler()
         current = main.fetch_server_time(client)
         first = scheduler.next_boundary_ms(current)
-        client.sleep(3600.0)
+        client.sleep(1800.0)
         second = scheduler.next_boundary_ms(current)
-        self.assertEqual(second, first + 3600000)
+        self.assertEqual(second, first + 1800000)
 
     # -- the startup synchronisation --------------------------------------
 
@@ -2700,7 +2706,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(len(rounds), 1)
         # One startup read, then the read after the wait to the boundary.
         self.assertEqual(len(session.calls), 2)
-        self.assertAlmostEqual(self.clock.slept[0], 3600.0, places=3)
+        self.assertAlmostEqual(self.clock.slept[0], 1800.0, places=3)
 
     def test_the_routine_mode_continues_after_a_cancelled_round(self):
         session = FakeTimeSession(self.clock)
@@ -2790,8 +2796,8 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(len(rounds), 2)
 
     def test_a_stored_rate_limit_resumes_at_the_first_boundary_not_earlier(self):
-        """A 429 wait that crosses an hour boundary is waited out, and the next
-        round starts at the first boundary not earlier than the deadline."""
+        """A 429 wait that crosses a 30-minute boundary is waited out, and the
+        next round starts at the first boundary not earlier than the deadline."""
         session = FakeTimeSession(self.clock)
         client = self.client(session)
         context = main.RunContext(
@@ -2802,13 +2808,14 @@ class ScheduleTests(unittest.TestCase):
             store=self.store,
             binance=client,
         )
-        # The stored deadline is 30 seconds after the first boundary. The
-        # client waits it out before the next request, so the next round
-        # starts at the boundary that follows the deadline.
-        deadline = self.clock.utc_now() + timedelta(minutes=60, seconds=30)
+        # The stored deadline is 30 seconds after the first 30-minute boundary
+        # (1796121000000 = 10:30). The client waits it out before the next
+        # request, so the next round starts at the boundary that follows the
+        # deadline (1796122800000 = 11:00).
+        deadline = self.clock.utc_now() + timedelta(minutes=30, seconds=30)
         self.store.replace(next_fetch_not_before_utc=deadline)
         deadline_ms = int(deadline.timestamp() * 1000)
-        expected_boundary = (deadline_ms // 3600000 + 1) * 3600000
+        expected_boundary = 1796122800000
         original = main.run_round
         rounds = []
 
@@ -5069,7 +5076,7 @@ class TelegramDeliveryTests(unittest.TestCase):
 
 
 class TelegramRetryTests(unittest.TestCase):
-    """The delivery is retried only when it is safe, and never across the hour."""
+    """The delivery is retried only when it is safe, and never across the interval."""
 
     BOT_TOKEN = "123456789:AAH0aVeryLongTokenValue_0123456789"
     CHAT_ID = "-1001234567890"
@@ -5117,9 +5124,9 @@ class TelegramRetryTests(unittest.TestCase):
         """Run the retry loop against a prepared Telegram session.
 
         ``estimate_ms`` is the estimate of the Binance time of the round, in
-        milliseconds. When it lies a little before the next hour boundary, the
-        ordinary waits still fit; when it lies just before the boundary, a long
-        wait would end in the next hour.
+        milliseconds. When it lies a little before the next 30-minute boundary,
+        the ordinary waits still fit; when it lies just before the boundary, a
+        long wait would end in the next interval.
         """
         settings = self.settings
         if delays is not None or max_retries is not None:
@@ -5146,8 +5153,9 @@ class TelegramRetryTests(unittest.TestCase):
             return ""
         return path.read_text(encoding="utf-8")
 
-    # The estimate is just inside the hour, so the ordinary waits still fit.
-    ESTIMATE_INSIDE_HOUR = 1796119200000 + 3500 * 1000  # 58:20 into the hour
+    # The estimate is just inside the 30-minute interval, so the ordinary
+    # waits still fit. 1796119200000 + 2800s = 10:46:20; next boundary = 11:00.
+    ESTIMATE_INSIDE_HOUR = 1796119200000 + 2800 * 1000
 
     def test_a_connect_timeout_is_retried_then_delivered(self):
         import requests
@@ -5240,25 +5248,26 @@ class TelegramRetryTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 1)
         self.assertEqual(slept, [])
 
-    def test_a_wait_beyond_the_hour_is_not_made(self):
+    def test_a_wait_beyond_the_interval_is_not_made(self):
         import requests
 
-        # The estimate is just before the boundary, so a 20 second wait would
-        # end in the next hour and must not be made.
-        estimate = 1796119200000 + 3590 * 1000
+        # The estimate is just before the next 30-minute boundary (1796122800000
+        # = 11:00), so a 20 second wait would end in the next interval and must
+        # not be made.
+        estimate = 1796122800000 - 10 * 1000
         session = TelegramPostSession()
         for _ in range(4):
             session.add(requests.exceptions.ConnectTimeout())
         outcome, slept = self.deliver(session, estimate)
         self.assertEqual(outcome, main.DELIVERY_FAILED)
         self.assertIn("retry_window_exceeded", self.log_content())
-        # A wait that ends exactly on the boundary still belongs to this hour,
-        # so 5 and 10 are made; the third wait (20 seconds) would end after
-        # the boundary, so it is the one that ends the delivery.
+        # A wait that ends exactly on the boundary still belongs to this
+        # interval, so 5 and 10 are made; the third wait (20 seconds) would
+        # end after the boundary, so it is the one that ends the delivery.
         self.assertEqual(slept, [5, 10])
 
-    def test_a_retry_after_beyond_the_hour_is_not_made(self):
-        estimate = 1796119200000 + 3595 * 1000
+    def test_a_retry_after_beyond_the_interval_is_not_made(self):
+        estimate = 1796122800000 - 5 * 1000
         session = TelegramPostSession()
         session.add(
             FakeResponse(429, {"ok": False, "parameters": {"retry_after": 30}})
