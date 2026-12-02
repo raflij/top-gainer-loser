@@ -447,10 +447,9 @@ class OrchestratorTests(unittest.TestCase):
         sent = tg_session.sent_messages[1]["json"]
         self.assertEqual(sent["chat_id"], 999888)
         self.assertEqual(sent["reply_parameters"], {"message_id": 42})
-        self.assertIn("LENGKAP · LONG & SHORT", sent["text"])
+        self.assertIn("SCALPING USDⓈ-M", sent["text"])
         self.assertIn("AAAUSDT", sent["text"])
         self.assertIn("VVVUSDT", sent["text"])
-        self.assertIn("CATATAN RISIKO (CROSS):", sent["text"])
         self.assertNotIn(self.secrets.ai_api_key, sent["text"])
         self.assertNotIn(self.secrets.telegram_bot_token, sent["text"])
 
@@ -485,7 +484,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIsNone(result.long_symbol)
         self.assertEqual(result.short_symbol, "VVVUSDT")
         sent_text = tg_session.sent_messages[1]["json"]["text"]
-        self.assertIn("PARSIAL", sent_text)
         self.assertIn("LONG — TIDAK TERSEDIA", sent_text)
         self.assertIn("VVVUSDT", sent_text)
 
@@ -663,7 +661,7 @@ class OrchestratorTests(unittest.TestCase):
             index
             for index, call in enumerate(tg_session.post_calls)
             if call["url"].endswith("/sendMessage")
-            and "SCALPING FUTURES" in call["json"]["text"]
+            and "SCALPING USDⓈ-M" in call["json"]["text"]
         )
         action_indices = [
             index

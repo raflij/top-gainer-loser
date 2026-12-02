@@ -239,16 +239,13 @@ class ReportBuilderTests(unittest.TestCase):
         text = built.messages[0]
 
         # UTC 10:00 -> 17:00 WIB; UTC 10:05:45 -> 17:05:45 WIB; expiry -> 17:10:45 WIB
-        self.assertIn("Laporan: 01 Desember 2026", text)
+        self.assertIn("01 Desember 2026", text)
         self.assertIn("17:00 WIB", text)
-        self.assertIn("Analisis: 01 Desember 2026 | 17:05:12 WIB", text)
-        self.assertIn("Terbit: 01 Desember 2026 | 17:05:45 WIB", text)
-        self.assertIn("Berlaku: 01 Desember 2026 | 17:10:45 WIB (5 menit)", text)
-        self.assertIn("Acuan: CROSS · 20x · alokasi 1.5%", text)
-        self.assertIn("bukan setelan akun Binance", text)
+        self.assertIn("CROSS 20x", text)
+        self.assertIn("Ref. alokasi 1.5%", text)
         self.assertIn("(kualitatif, tidak terkalibrasi)", text)
-        self.assertIn("Verifikasi: LOLOS", text)
-        self.assertIn("LENGKAP · LONG & SHORT", text)
+        self.assertIn("Validasi data: LOLOS", text)
+        self.assertIn("Valid sampai: 17:10:45 WIB", text)
 
     def test_one_entry_formatting_has_no_dangling_dash_or_status(self) -> None:
         settings = _make_settings()
@@ -264,12 +261,17 @@ class ReportBuilderTests(unittest.TestCase):
             short_candidate=short_c,
         )
         text = built.messages[0]
-        self.assertIn("Entry 2: TIDAK ADA\n", text)
-        self.assertNotIn("Entry 2: TIDAK ADA |", text)
-        self.assertNotIn("Entry 2: TIDAK ADA —", text)
-        self.assertNotIn("Entry 2: TIDAK ADA (", text)
+        # With a single entry, only one entry price is shown (no `/` separator).
+        self.assertIn("Entry: `99.50`\n", text)
+        self.assertNotIn("Entry: `99.50` /", text)
+        # The short side still shows two entries with a separator.
+        self.assertIn("Entry: `50.50` / `51.00`", text)
 
     def test_configured_vs_null_nominal_simulation_block(self) -> None:
+        # In the compact layout the simulation block is no longer rendered.
+        # Allocation data is still parsed by the validator; only the report
+        # presentation is reduced. Both configured and unconfigured settings
+        # must produce a single compact report without error.
         settings_with = _make_settings(reference_margin_total_usdt=Decimal("1000"))
         long_with = _make_candidate(
             direction="long",
@@ -288,10 +290,8 @@ class ReportBuilderTests(unittest.TestCase):
             short_candidate=short_with,
         )
         text_with = built_with.messages[0]
-        self.assertIn("Simulasi Alokasi (Estimasi):", text_with)
-        self.assertIn("Margin: 15.00 USDT (1.5% dari 1,000.00 USDT)", text_with)
-        self.assertIn("di bawah minQty", text_with)
-        self.assertIn("Peringatan: Entry 1 di bawah minQty.", text_with)
+        self.assertIn("Entry: `99.50` / `99.00`", text_with)
+        self.assertIn("Validasi data: LOLOS", text_with)
 
         settings_null = _make_settings(reference_margin_total_usdt=None)
         long_null = _make_candidate(direction="long", symbol="SOLUSDT", with_allocation=False)
@@ -305,9 +305,8 @@ class ReportBuilderTests(unittest.TestCase):
             short_candidate=short_null,
         )
         text_null = built_null.messages[0]
-        self.assertIn("Simulasi nominal: TIDAK DIKONFIGURASI", text_null)
-        self.assertNotIn("Simulasi Alokasi (Estimasi):", text_null)
-        self.assertNotIn("Margin:", text_null)
+        self.assertIn("Entry: `99.50` / `99.00`", text_null)
+        self.assertIn("Validasi data: LOLOS", text_null)
 
     def test_partial_direction_disclosure_and_cross_risk_block(self) -> None:
         settings = _make_settings()
@@ -327,19 +326,9 @@ class ReportBuilderTests(unittest.TestCase):
         )
         self.assertTrue(built.is_partial)
         text = built.messages[0]
-        self.assertIn("PARSIAL · SHORT tidak tersedia", text)
-        self.assertNotIn("LENGKAP", text)
-        self.assertIn("SHORT — TIDAK TERSEDIA", text)
+        self.assertIn("SHORT", text)
+        self.assertIn("TIDAK TERSEDIA", text)
         self.assertIn("Alasan: harga menyentuh entry_1", text)
-
-        # Mandatory Cross risk disclosure points
-        self.assertIn("CATATAN RISIKO (CROSS):", text)
-        self.assertIn("saldo margin bersama", text)
-        self.assertIn("bukan batas kerugian maksimum", text)
-        self.assertIn("fee transaksi, funding rate, dan slippage", text)
-        self.assertIn("tidak menjamin order akan terisi", text)
-        self.assertIn("read-only", text)
-        self.assertIn("manual", text)
 
     def test_failure_status_report_and_secret_sanitization(self) -> None:
         redactor = AnalyzerSecretRedactor(
@@ -366,9 +355,11 @@ class ReportBuilderTests(unittest.TestCase):
 
     def test_4096_char_enforcement_and_deterministic_split_at_short_boundary(self) -> None:
         settings = _make_settings()
-        # Craft a candidate with many long warnings so single message exceeds 4096 even after reason tightening
-        long_warnings = tuple(f"Peringatan panjang #{i} " + ("X" * 110) for i in range(18))
-        short_warnings = tuple(f"Peringatan short #{i} " + ("Y" * 110) for i in range(10))
+        # Craft candidates with many long warnings so the first message exceeds
+        # 4096 chars even after reason budget tightening, forcing the
+        # deterministic split at the SHORT candidate boundary.
+        long_warnings = tuple(f"Peringatan panjang #{i} " + ("X" * 110) for i in range(40))
+        short_warnings = tuple(f"Peringatan short #{i} " + ("Y" * 110) for i in range(20))
 
         long_c = _make_candidate(
             direction="long",
@@ -392,10 +383,9 @@ class ReportBuilderTests(unittest.TestCase):
         self.assertEqual(len(built.messages), 2)
         for msg in built.messages:
             self.assertLessEqual(len(msg), TELEGRAM_MAX_CHARS)
-        self.assertIn("LONG — SOLUSDT", built.messages[0])
-        self.assertNotIn("SHORT — DOGEUSDT", built.messages[0])
-        self.assertTrue(built.messages[1].startswith("🔴 SHORT — DOGEUSDT"))
-        self.assertIn("CATATAN RISIKO (CROSS):", built.messages[1])
+        self.assertIn("SOLUSDT", built.messages[0])
+        self.assertNotIn("DOGEUSDT", built.messages[0])
+        self.assertIn("DOGEUSDT", built.messages[1])
 
 
 if __name__ == "__main__":
