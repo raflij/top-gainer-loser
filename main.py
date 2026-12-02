@@ -19,6 +19,7 @@ import signal
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,22 @@ MIN_RANKED_PAIRS = 10
 TELEGRAM_MAX_CHARS = 4096
 CLOCK_SKEW_TOLERANCE_MS = 1000
 STARTUP_SYNC_RETRY_SECONDS = 60
+
+# Telegram commands and buttons. Only /analyze is offered: the rest of the old
+# dead menu (/start /status /analyze with no behaviour behind them) is replaced
+# by this single manual trigger so nothing is left dangling.
+TELEGRAM_COMMAND_ANALYZE = "/analyze"
+TELEGRAM_COMMAND_HELP = "/help"
+TELEGRAM_BUTTON_ANALYZE_NOW = "⚡ Analisis sekarang"
+TELEGRAM_MENU_COMMANDS = (
+    (TELEGRAM_COMMAND_ANALYZE, "Jalankan analisis laporan sekarang (bukan jadwal)"),
+    (TELEGRAM_COMMAND_HELP, "Lihat panduan singkat bot"),
+)
+TELEGRAM_HELP_TEXT = (
+    "Bot laporan pasar Binance futures.\n"
+    "Ketik /analyze lalu klik tombol untuk membuat laporan dan analisis sekarang,\n"
+    "di luar jadwal jam UTC. Laporan utama selalu dikirim terlebih dahulu."
+)
 
 MINIMUM_PYTHON_VERSION = (3, 10)
 
@@ -288,6 +305,7 @@ class Secrets:
 
     telegram_bot_token: str
     telegram_chat_id: str
+    ai_api_key: Optional[str] = None
 
 
 def _read_json_document(path: Path, label: str) -> Any:
@@ -345,9 +363,26 @@ def load_secrets(path: Path) -> Secrets:
         if value.strip().upper().startswith(_PLACEHOLDER_PREFIX):
             _reject_placeholder(key)
         values[key] = value.strip()
+
+    ai_api_key: Optional[str] = None
+    if "ai_api_key" in document:
+        raw_ai = document["ai_api_key"]
+        if not isinstance(raw_ai, str):
+            raise ConfigurationError(
+                "secrets file key 'ai_api_key' must be a string"
+            )
+        if not raw_ai.strip():
+            raise ConfigurationError(
+                "secrets file key 'ai_api_key' must not be empty or whitespace only"
+            )
+        if raw_ai.strip().upper().startswith(_PLACEHOLDER_PREFIX):
+            _reject_placeholder("ai_api_key")
+        ai_api_key = raw_ai.strip()
+
     return Secrets(
         telegram_bot_token=values["telegram_bot_token"],
         telegram_chat_id=values["telegram_chat_id"],
+        ai_api_key=ai_api_key,
     )
 
 
@@ -2483,6 +2518,75 @@ def deliver_telegram_report(
         attempts = retry
 
 
+# ---------------------------------------------------------------------------
+# Telegram menu and manual analysis trigger
+# ---------------------------------------------------------------------------
+
+
+def set_telegram_menu(secrets: Any) -> None:
+    """Install the live bot menu so no dead command stays visible.
+
+    Only /analyze (manual full flow) and /help are installed. Anything else
+    that a previous bot version may have registered (for example /start and
+    /status with no handler behind them) is replaced and no longer shown to
+    users. Telegram scopes the menu to the default scope (all private chats).
+    """
+    url = "%s/bot%s/setMyCommands" % (TELEGRAM_BASE_URL, secrets.telegram_bot_token)
+    payload = {"commands": [{"command": name, "description": desc} for name, desc in TELEGRAM_MENU_COMMANDS]}
+    try:
+        requests.post(url, json=payload, timeout=10)
+    except requests.exceptions.RequestException:
+        # The menu is a convenience only; it never blocks the run.
+        pass
+
+
+def build_analyze_keyboard() -> Dict[str, Any]:
+    """Inline keyboard with a single manual ``Analisis sekarang`` button."""
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": TELEGRAM_BUTTON_ANALYZE_NOW,
+                    "callback_data": "analyze_now",
+                }
+            ]
+        ]
+    }
+
+
+def send_analyze_menu(
+    chat_id: int,
+    secrets: Any,
+    session: Any = None,
+) -> None:
+    """Send one message that carries the manual ``Analisis sekarang`` button.
+
+    The menu is optional: a failure is swallowed so the analysis run can
+    continue without it. No secret is logged.
+    """
+    base = session if session is not None else requests
+    url = "%s/bot%s/sendMessage" % (TELEGRAM_BASE_URL, secrets.telegram_bot_token)
+    body = {
+        "chat_id": chat_id,
+        "text": "Klik tombol di bawah untuk menjalankan laporan dan analisis sekarang (di luar jadwal jam UTC).",
+        "reply_markup": build_analyze_keyboard(),
+    }
+    try:
+        base.post(url, json=body, timeout=10)
+    except requests.exceptions.RequestException:
+        pass
+
+
+def is_analyze_command(text: str) -> bool:
+    """Return True when ``text`` is exactly the manual analysis command."""
+    return text.strip() == TELEGRAM_COMMAND_ANALYZE
+
+
+def is_help_command(text: str) -> bool:
+    """Return True when ``text`` is exactly the help command."""
+    return text.strip() == TELEGRAM_COMMAND_HELP
+
+
 class InstanceLockError(Exception):
     """Raised when the single-instance lock cannot be taken."""
 
@@ -2650,20 +2754,25 @@ class RunOptions:
     """Runtime options selected on the command line."""
 
     once: bool = False
+    manual: bool = False
 
 
 def parse_arguments(argv: Optional[Sequence[str]] = None) -> RunOptions:
-    """Parse the command line. Only '--once' is accepted."""
+    """Parse the command line. Only '--once' and '--manual' are accepted."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     once = False
+    manual = False
     for argument in arguments:
         if argument == "--once":
             once = True
+        elif argument == "--manual":
+            manual = True
         else:
             raise ConfigurationError(
-                "unsupported argument '%s'; usage: python main.py [--once]" % argument
+                "unsupported argument '%s'; usage: python main.py [--once | --manual]"
+                % argument
             )
-    return RunOptions(once=once)
+    return RunOptions(once=once, manual=manual)
 
 
 # ---------------------------------------------------------------------------
@@ -2671,7 +2780,7 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> RunOptions:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass
 class RunContext:
     """Everything the run phase needs, gathered by the startup sequence."""
 
@@ -2685,6 +2794,26 @@ class RunContext:
     # delivery use the standard library client; tests inject a stand-in so a
     # round that reaches the report never contacts the real network.
     telegram_session: Any = None
+    # Optional hook called after a report is successfully delivered. It receives
+    # (report_text, reference_time, estimate_ms) and may start an analysis flow.
+    # It must return None or an int exit code; a failure here never cancels the
+    # delivered report.
+    post_report_hook: Optional[Callable[[str, datetime, int], Optional[int]]] = None
+    # The durable analyzer state store, created once at startup and shared by
+    # every manual analysis trigger. Imported lazily to avoid an import cycle
+    # with the analyzer package.
+    analyzer_store: Any = None
+    # The Telegram receiver used by the analyzer, created once at startup so a
+    # manual /analyze trigger reuses the same lock and state as the hourly run.
+    analyzer_receiver: Any = None
+    # The analyzer settings, loaded once at startup and shared by every manual
+    # trigger. Imported lazily to avoid an import cycle with the analyzer
+    # package.
+    analyzer_settings: Any = None
+    # The analyzer secrets, loaded once at startup and shared by every manual
+    # trigger. Imported lazily to avoid an import cycle with the analyzer
+    # package.
+    analyzer_secrets: Any = None
 
     @property
     def state(self) -> RuntimeState:
@@ -2712,18 +2841,33 @@ def run_round(context: RunContext, binance_time: BinanceTime) -> int:
     started = context.binance.monotonic()
     context.events.check_started(mode, format_report_timestamp(reference_time))
     try:
-        code = _run_round_body(context, binance_time, reference_time)
+        code, report_text, ms_est = build_round_report(
+            context, binance_time, reference_time
+        )
+        if code != EXIT_CODE_SUCCESS:
+            return code
+        if report_text is None:
+            return EXIT_CODE_RUNTIME_FAILURE
+        code = _deliver_report_text(
+            context, report_text, reference_time, ms_est or 0
+        )
+        return code
     finally:
         context.events.check_finished(
             "completed", context.binance.monotonic() - started
         )
-    return code
 
 
-def _run_round_body(
+def build_round_report(
     context: RunContext, binance_time: BinanceTime, reference_time: datetime
-) -> int:
-    """The steps of a monitoring round, between the check start and end events."""
+) -> Tuple[int, Optional[str], Optional[int]]:
+    """Build the round report text without delivering it.
+
+    Returns ``(EXIT_CODE_*, report_text, estimate_ms)``. A cancelled round
+    yields a failure code and ``None`` text so the caller never sends a partial
+    report. The estimate is taken at the moment the market summary answer
+    arrived, so it anchors every later freshness and delivery computation.
+    """
     try:
         contracts = fetch_eligible_contracts(
             context.binance, context.settings.excluded_assets
@@ -2735,7 +2879,7 @@ def _run_round_body(
             "exchange_info_unavailable",
             "reason=%s" % getattr(error, "reason", type(error).__name__),
         )
-        return EXIT_CODE_RUNTIME_FAILURE
+        return EXIT_CODE_RUNTIME_FAILURE, None, None
 
     context.events.eligible_pair_count(len(contracts))
 
@@ -2748,7 +2892,7 @@ def _run_round_body(
             "market_summary_unavailable",
             "reason=%s" % getattr(error, "reason", type(error).__name__),
         )
-        return EXIT_CODE_RUNTIME_FAILURE
+        return EXIT_CODE_RUNTIME_FAILURE, None, None
 
     snapshots = summary.snapshots
     candidates = select_ranking_candidates(
@@ -2756,10 +2900,6 @@ def _run_round_body(
     )
     context.events.filtered_pair_count(len(candidates), len(snapshots) - len(candidates))
 
-    # The estimate of the Binance time is taken at the moment the market
-    # summary answer arrived, so the close time of the summary is compared
-    # with the newest known official time, never with the raw server time of
-    # the round and never with the wall clock of the computer.
     estimate_ms = binance_time.estimate_ms(summary.received_monotonic)
     try:
         freshness = check_snapshot_freshness(
@@ -2774,9 +2914,7 @@ def _run_round_body(
             "market_summary_stale",
             "reason=%s" % error.reason,
         )
-        return EXIT_CODE_RUNTIME_FAILURE
-
-    context.events.snapshot_freshness(freshness)
+        return EXIT_CODE_RUNTIME_FAILURE, None, None
 
     try:
         ranking = rank_candidates(candidates)
@@ -2786,38 +2924,33 @@ def _run_round_body(
             "ranking_unavailable",
             "reason=%s" % error.reason,
         )
-        return EXIT_CODE_RUNTIME_FAILURE
+        return EXIT_CODE_RUNTIME_FAILURE, None, None
 
-    context.events.ranked_results(
-        "strongest", [_ranked_entry(candidate) for candidate in ranking.strongest]
-    )
-    context.events.ranked_results(
-        "weakest", [_ranked_entry(candidate) for candidate in ranking.weakest]
-    )
-
-    # The reference time is the official server time of the round cut to the
-    # minute, so the header never depends on the wall clock of the computer.
     try:
-        report = build_report(ranking, reference_time)
+        report_text = build_report(ranking, reference_time)
     except ReportError as error:
         context.binance.cancel_round(error)
         context.events.cancellation(
             "report_unavailable",
             "reason=%s" % error.reason,
         )
-        return EXIT_CODE_RUNTIME_FAILURE
+        return EXIT_CODE_RUNTIME_FAILURE, None, None
 
     context.events.report_built(
-        len(report), format_report_timestamp(reference_time)
+        len(report_text), format_report_timestamp(reference_time)
     )
+    return EXIT_CODE_SUCCESS, report_text, estimate_ms
 
-    # The delivery of the round waits out any active restriction and retries
-    # only when it is safe to do so, so a stale report is never sent into the
-    # next hour. The estimate of the Binance time is taken at the moment the
-    # market summary answer arrived, so the retry window is measured against
-    # the official time, never the wall clock of the computer.
+
+def _deliver_report_text(
+    context: RunContext,
+    report_text: str,
+    reference_time: datetime,
+    estimate_ms: int,
+) -> int:
+    """Deliver one report text and return the exit code of the delivery."""
     outcome = deliver_telegram_report(
-        report,
+        report_text,
         context.settings,
         context.secrets,
         context.events,
@@ -2828,6 +2961,10 @@ def _run_round_body(
     )
     if outcome != DELIVERY_DELIVERED:
         return EXIT_CODE_RUNTIME_FAILURE
+    if context.post_report_hook is not None:
+        hook_outcome = context.post_report_hook(report_text, reference_time, estimate_ms)
+        if hook_outcome is not None and hook_outcome != EXIT_CODE_SUCCESS:
+            context.events.error("post report hook", "exit_code=%s" % hook_outcome)
     return EXIT_CODE_SUCCESS
 
 
@@ -2852,17 +2989,33 @@ def run_once(context: RunContext) -> int:
     return run_round(context, binance_time)
 
 
-def run_routine(context: RunContext) -> int:
-    """Run the routine hourly monitoring loop.
+def _start_telegram_poller(
+    context: RunContext, stop_event: threading.Event
+) -> threading.Thread:
+    """Start a background thread that polls Telegram for manual triggers.
 
-    The official time is read once at startup to find the first future hour
-    boundary. That read is outside the three counted requests of a round.
-    Every round then reads the official time again, waits for its boundary,
-    and runs. A missed boundary is skipped and never replayed.
-
-    A cancelled round is logged and the loop continues at the next boundary.
-    Only a local halt stops the program.
+    The thread runs independently of the hourly schedule so a ``/analyze``
+    command or the ``Analisis sekarang`` button can be handled at any time,
+    not only between hourly rounds. Every failure is swallowed so the hourly
+    service never dies because of a Telegram polling hiccup.
     """
+
+    def loop() -> None:
+        while not stop_event.is_set():
+            try:
+                poll_telegram_updates(context, long_poll_seconds=5)
+            except Exception as exc:  # noqa: BLE001
+                context.events.error(
+                    "telegram poller", sanitize_exception(exc, context.events.redactor)
+                )
+            stop_event.wait(5.0)
+
+    thread = threading.Thread(target=loop, name="telegram-poller", daemon=True)
+    thread.start()
+    return thread
+
+
+def run_routine(context: RunContext) -> int:
     scheduler = BinanceTimeScheduler(context.binance, context.events)
     current = scheduler.synchronize()
     while True:
@@ -2883,6 +3036,12 @@ def run_routine(context: RunContext) -> int:
             current = scheduler.synchronize()
             continue
         run_round(context, current)
+        # Poll Telegram for manual triggers between rounds. A failure here is
+        # logged but never stops the hourly service.
+        try:
+            poll_telegram_updates(context, long_poll_seconds=0)
+        except Exception as exc:  # noqa: BLE001
+            context.events.error("telegram poll", sanitize_exception(exc, context.events.redactor))
 
 
 def main(argv: Optional[Sequence[str]] = None, runner: Optional[Runner] = None) -> int:
@@ -2999,6 +3158,33 @@ def start(argv: Optional[Sequence[str]], runner: Optional[Runner], lock: Instanc
     selected = run_once if options.once else run_routine
     if runner is not None:
         selected = runner
+
+    # Install the live menu so dead commands from older bot versions are
+    # replaced by the single working /analyze trigger.
+    set_telegram_menu(secrets)
+
+    # Wire the automatic analysis flow into every delivered report. The hook
+    # never blocks delivery: if analysis setup fails, the hourly report still
+    # reaches Telegram. A background Telegram poller is also started so a
+    # manual /analyze command or button click can be handled at any time,
+    # not only between hourly rounds.
+    poll_stop: Optional[threading.Event] = None
+    if options.manual or not options.once:
+        try:
+            (
+                context.analyzer_store,
+                context.analyzer_receiver,
+                context.analyzer_settings,
+                context.analyzer_secrets,
+            ) = _create_analyzer_parts(settings, secrets, setup.events)
+        except Exception as exc:  # noqa: BLE001
+            context.events.error(
+                "analyzer setup", sanitize_exception(exc, setup.events.redactor)
+            )
+        context.post_report_hook = _make_post_report_hook(context)
+        poll_stop = threading.Event()
+        _start_telegram_poller(context, poll_stop)
+
     try:
         return selected(context)
     except BinanceHalt:
@@ -3010,6 +3196,272 @@ def start(argv: Optional[Sequence[str]], runner: Optional[Runner], lock: Instanc
             file=sys.stderr,
         )
         return EXIT_CODE_BINANCE_418_HALT
+    finally:
+        if poll_stop is not None:
+            poll_stop.set()
+
+
+# ---------------------------------------------------------------------------
+# Manual analysis trigger and chat listener
+# ---------------------------------------------------------------------------
+
+
+def _create_analyzer_parts(
+    settings: Settings, secrets: Secrets, events: "MonitorLogger"
+) -> Tuple[Any, Any]:
+    """Create the analyzer state store and Telegram receiver shared by all runs.
+
+    Imported lazily here because the analyzer package imports ``main``, which
+    would otherwise create an import cycle.
+    """
+    from analyzer.settings import (
+        AnalyzerSecretRedactor,
+        AnalyzerSettings,
+        AnalyzerSecrets,
+        load_default_analyzer_settings,
+        load_default_analyzer_secrets,
+    )
+    from analyzer.telegram_receiver import (
+        AnalyzerStateStore,
+        TelegramReceiver,
+        TelegramReceiverLock,
+        receiver_lock_path,
+    )
+
+    analyzer_settings: AnalyzerSettings = load_default_analyzer_settings()
+    analyzer_secrets: AnalyzerSecrets = load_default_analyzer_secrets()
+    redactor = AnalyzerSecretRedactor(
+        telegram_bot_token=analyzer_secrets.telegram_bot_token,
+        ai_api_key=analyzer_secrets.ai_api_key,
+    )
+    store = AnalyzerStateStore(
+        project_path("analyzer_state.json"),
+        redactor=redactor,
+    )
+    lock = TelegramReceiverLock(receiver_lock_path(analyzer_secrets.telegram_bot_token))
+    lock.acquire()
+    receiver = TelegramReceiver(
+        analyzer_settings,
+        analyzer_secrets,
+        store,
+        lock=lock,
+    )
+    return store, receiver, analyzer_settings, analyzer_secrets
+
+
+def _make_post_report_hook(context: RunContext) -> Callable[[str, datetime, int], Optional[int]]:
+    """Return the hook that starts analysis right after a report is delivered."""
+
+    def hook(report_text: str, reference_time: datetime, estimate_ms: int) -> Optional[int]:
+        return run_analysis_flow(
+            context,
+            report_text=report_text,
+            reference_time=reference_time,
+            estimate_ms=estimate_ms,
+        )
+
+    return hook
+
+
+def run_analysis_flow(
+    context: RunContext,
+    *,
+    report_text: str,
+    reference_time: datetime,
+    estimate_ms: int,
+) -> Optional[int]:
+    """Run the analyzer over one report and deliver its signal replies.
+
+    This is the shared seam for both the automatic post-report flow and the
+    manual ``/analyze`` trigger. A failure here never cancels the report that
+    was already delivered.
+    """
+    if context.analyzer_receiver is None or context.analyzer_store is None:
+        context.events.error(
+            "analysis flow", "reason=analyzer_parts_not_ready"
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    if context.analyzer_settings is None or context.analyzer_secrets is None:
+        context.events.error(
+            "analysis flow", "reason=analyzer_config_not_ready"
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    from analyzer.orchestrator import process_authorized_message
+    from analyzer.settings import AnalyzerSecretRedactor
+
+    redactor = AnalyzerSecretRedactor(
+        telegram_bot_token=context.analyzer_secrets.telegram_bot_token,
+        ai_api_key=context.analyzer_secrets.ai_api_key or "",
+    )
+
+    try:
+        message = _build_authorized_message(
+            context,
+            report_text=report_text,
+            received_time=reference_time,
+        )
+    except Exception as exc:  # noqa: BLE001
+        context.events.error(
+            "analysis flow", sanitize_exception(exc, redactor)
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    try:
+        result = process_authorized_message(
+            message,
+            settings=context.analyzer_settings,
+            secrets=context.analyzer_secrets,
+            receiver=context.analyzer_receiver,
+            binance_session=context.telegram_session,
+            ai_session=context.telegram_session,
+        )
+    except Exception as exc:  # noqa: BLE001
+        context.events.error(
+            "analysis flow", sanitize_exception(exc, redactor)
+        )
+        return EXIT_CODE_RUNTIME_FAILURE
+
+    context.events.info(
+        "analysis flow finished",
+        "update_id=%d status=%s ai_calls=%d"
+        % (result.update_id, result.status, result.ai_calls_made),
+    )
+    return EXIT_CODE_SUCCESS
+
+
+def _build_authorized_message(
+    context: RunContext,
+    *,
+    report_text: str,
+    received_time: datetime,
+) -> Any:
+    """Build an ``AuthorizedTelegramMessage`` carrying one built report.
+
+    Imported lazily because the analyzer package imports ``main``.
+    """
+    from analyzer.telegram_receiver import AuthorizedTelegramMessage
+
+    # Use the epoch-milliseconds of the received time as the update_id so every
+    # trigger gets its own record in the state store and is never treated as a
+    # duplicate of a previous one.
+    update_id = int(received_time.timestamp() * 1000)
+
+    return AuthorizedTelegramMessage(
+        update_id=update_id,
+        chat_id=context.secrets.telegram_chat_id,
+        user_id=context.secrets.telegram_chat_id,
+        message_id=1,
+        text=report_text,
+        telegram_message_time=received_time,
+        received_time=received_time,
+    )
+
+
+def poll_telegram_updates(
+    context: RunContext,
+    *,
+    long_poll_seconds: int = 0,
+) -> None:
+    """Poll Telegram once and process any authorized manual trigger.
+
+    Accepts the ``/analyze`` command and the ``Analisis sekarang`` button
+    callback. Every accepted trigger runs the full report + analysis flow
+    immediately, outside the hourly schedule.
+    """
+    if context.analyzer_receiver is None:
+        return
+
+    from analyzer.orchestrator import process_authorized_message
+    from analyzer.settings import AnalyzerSecretRedactor
+
+    if context.analyzer_secrets is None:
+        return
+
+    redactor = AnalyzerSecretRedactor(
+        telegram_bot_token=context.analyzer_secrets.telegram_bot_token,
+        ai_api_key=context.analyzer_secrets.ai_api_key or "",
+    )
+
+    try:
+        messages = context.analyzer_receiver.poll_once(
+            long_poll_seconds=long_poll_seconds
+        )
+    except Exception as exc:  # noqa: BLE001
+        context.events.error(
+            "telegram poll", sanitize_exception(exc, redactor)
+        )
+        return
+
+    for msg in messages:
+        text = msg.text or ""
+        if not (is_analyze_command(text) or is_help_command(text)):
+            continue
+
+        if is_help_command(text):
+            try:
+                context.analyzer_receiver.send_reply(
+                    msg.chat_id,
+                    msg.message_id,
+                    TELEGRAM_HELP_TEXT,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+
+        # Build the full report first, then run analysis over it. Delivery
+        # failures of either message are logged but never stop the listener.
+        try:
+            context.binance.begin_round()
+            binance_time = fetch_server_time(context.binance)
+        except Exception as exc:  # noqa: BLE001
+            context.events.error(
+                "manual flow server time", sanitize_exception(exc, redactor)
+            )
+            continue
+
+        reference_time = binance_time.reference_datetime()
+        try:
+            code, report_text, ms_est = build_round_report(
+                context, binance_time, reference_time
+            )
+        except Exception as exc:  # noqa: BLE001
+            context.events.error(
+                "manual flow report", sanitize_exception(exc, redactor)
+            )
+            continue
+
+        if code != EXIT_CODE_SUCCESS or report_text is None:
+            context.events.cancellation(
+                "manual flow report", "reason=build_failed code=%s" % code
+            )
+            continue
+
+        try:
+            deliver_outcome = _deliver_report_text(
+                context, report_text, reference_time, ms_est or 0
+            )
+        except Exception as exc:  # noqa: BLE001
+            context.events.error(
+                "manual flow delivery", sanitize_exception(exc, redactor)
+            )
+            continue
+
+        if deliver_outcome != EXIT_CODE_SUCCESS:
+            continue
+
+        try:
+            run_analysis_flow(
+                context,
+                report_text=report_text,
+                reference_time=reference_time,
+                estimate_ms=ms_est or 0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            context.events.error(
+                "manual flow analysis", sanitize_exception(exc, redactor)
+            )
 
 
 if __name__ == "__main__":
